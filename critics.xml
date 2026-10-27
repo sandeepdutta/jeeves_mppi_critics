@@ -6,5 +6,8 @@
     <class type="mppi::critics::PathHeadingCritic" base_class_type="mppi::critics::CriticFunction">
       <description>Heading along the path in either direction of travel, so turns start as the path bends</description>
     </class>
+    <class type="mppi::critics::ApproachSpeedCritic" base_class_type="mppi::critics::CriticFunction">
+      <description>Slows down ahead of the goal and of sharp turns in the path</description>
+    </class>
   </library>
 </class_libraries>

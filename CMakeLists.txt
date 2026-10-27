@@ -28,6 +28,7 @@ add_compile_options(-O3 -finline-limit=10000000 -ffp-contract=fast -ffast-math -
 add_library(jeeves_mppi_critics SHARED
   src/narrow_passage_critic.cpp
   src/path_heading_critic.cpp
+  src/approach_speed_critic.cpp
 )
 target_include_directories(jeeves_mppi_critics PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -49,6 +50,9 @@ ament_target_dependencies(critic_test rclcpp_lifecycle)
 add_executable(heading_test test/heading_test.cpp)
 target_link_libraries(heading_test jeeves_mppi_critics)
 ament_target_dependencies(heading_test rclcpp_lifecycle)
+add_executable(speed_test test/speed_test.cpp)
+target_link_libraries(speed_test jeeves_mppi_critics)
+ament_target_dependencies(speed_test rclcpp_lifecycle)
 
 install(TARGETS jeeves_mppi_critics
   ARCHIVE DESTINATION lib
