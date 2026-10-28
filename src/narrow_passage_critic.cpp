@@ -1,6 +1,7 @@
 #include "jeeves_mppi_critics/narrow_passage_critic.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <cmath>
 #include <limits>
 
@@ -69,6 +70,9 @@ void NarrowPassageCritic::initialize()
   // Passages from the global plan: nav_msgs/Path topic (e.g. /plan, in the zone map's frame) whose
   // narrow stretches are found once per plan in the zone map ("" = off; needs zone_map_topic).
   getParam(global_plan_topic_, "global_plan_topic", std::string(""));
+  // Debug: publish the passages found on each global plan on /narrow_passage_critic/passages
+  // (MarkerArray, zone map frame): red = narrow stretch, yellow = lead-in, text = narrowest width.
+  getParam(publish_markers_, "publish_markers", false);
   // A passage takes part when the robot is within this distance of its target line, m.
   getParam(global_activation_distance_, "global_activation_distance", 1.6f);
   // Global-plan lead-in: straight on the passage's entry axis for this far before the entry, m,
@@ -108,6 +112,10 @@ void NarrowPassageCritic::initialize()
       plan_sub_ = sub_node_->create_subscription<nav_msgs::msg::Path>(
         global_plan_topic_, rclcpp::QoS(1).reliable(),
         [this](nav_msgs::msg::Path::ConstSharedPtr p) {setGlobalPlan(p);});
+    }
+    if (publish_markers_ && !global_plan_topic_.empty()) {
+      marker_pub_ = sub_node_->create_publisher<visualization_msgs::msg::MarkerArray>(
+        "/narrow_passage_critic/passages", rclcpp::QoS(1).reliable().transient_local());
     }
     sub_exec_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
     sub_exec_->add_node(sub_node_);
@@ -376,11 +384,74 @@ void NarrowPassageCritic::computePassages(
     }
     k = e;
   }
+  if (marker_pub_) {
+    publishPassageMarkers(map.header.frame_id);
+  }
   if (log) {  // recomputed on every new zone map too (~1 Hz); only a new plan is worth a line
     RCLCPP_INFO(
       logger_, "NarrowPassageCritic: %zu narrow passage(s) on the new global plan (%d points)",
       passages_.size(), n);
   }
+}
+
+void NarrowPassageCritic::publishPassageMarkers(const std::string & frame)
+{
+  visualization_msgs::msg::MarkerArray arr;
+  visualization_msgs::msg::Marker clear;
+  clear.header.frame_id = frame;
+  clear.action = visualization_msgs::msg::Marker::DELETEALL;
+  arr.markers.push_back(clear);
+  const auto stamp = clock_ ? clock_->now() : rclcpp::Clock().now();
+  int id = 0;
+  auto line = [&](const std::vector<float> & xs, const std::vector<float> & ys, float r, float g,
+      float b, float w, const char * ns) {
+      if (xs.size() < 2) {return;}
+      visualization_msgs::msg::Marker m;
+      m.header.frame_id = frame;
+      m.header.stamp = stamp;
+      m.ns = ns;
+      m.id = id++;
+      m.type = visualization_msgs::msg::Marker::LINE_STRIP;
+      m.action = visualization_msgs::msg::Marker::ADD;
+      m.pose.orientation.w = 1.0;
+      m.scale.x = w;
+      m.color.r = r;
+      m.color.g = g;
+      m.color.b = b;
+      m.color.a = 1.0f;
+      for (std::size_t i = 0; i < xs.size(); ++i) {
+        geometry_msgs::msg::Point pt;
+        pt.x = xs[i];
+        pt.y = ys[i];
+        pt.z = 0.05;
+        m.points.push_back(pt);
+      }
+      arr.markers.push_back(m);
+    };
+  for (const auto & p : passages_) {
+    line(p.lead_x, p.lead_y, 1.0f, 0.85f, 0.0f, 0.02f, "lead_in");
+    line(p.x, p.y, 1.0f, 0.1f, 0.1f, 0.05f, "passage");
+    visualization_msgs::msg::Marker t;
+    t.header.frame_id = frame;
+    t.header.stamp = stamp;
+    t.ns = "width";
+    t.id = id++;
+    t.type = visualization_msgs::msg::Marker::TEXT_VIEW_FACING;
+    t.action = visualization_msgs::msg::Marker::ADD;
+    const std::size_t mid = p.x.size() / 2;
+    t.pose.position.x = p.x[mid];
+    t.pose.position.y = p.y[mid];
+    t.pose.position.z = 0.3;
+    t.pose.orientation.w = 1.0;
+    t.scale.z = 0.12;
+    t.color.r = t.color.g = t.color.b = 1.0f;
+    t.color.a = 1.0f;
+    char buf[32];
+    std::snprintf(buf, sizeof(buf), "%.2f m", p.width);
+    t.text = buf;
+    arr.markers.push_back(t);
+  }
+  marker_pub_->publish(arr);
 }
 
 bool NarrowPassageCritic::findGlobalZone(const CriticData & data)

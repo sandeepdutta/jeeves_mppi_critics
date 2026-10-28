@@ -16,6 +16,7 @@ set(dependencies_pkgs
   nav2_costmap_2d
   nav2_mppi_controller
   nav_msgs
+  visualization_msgs
   tf2
   tf2_ros
 )

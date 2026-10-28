@@ -36,6 +36,7 @@
 #include "nav_msgs/msg/path.hpp"
 
 #include "nav2_mppi_controller/critic_function.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
 #include "nav2_mppi_controller/models/state.hpp"
 #include "nav2_mppi_controller/tools/utils.hpp"
 
@@ -132,6 +133,10 @@ protected:
   float straight_lead_in_{1.2f};
   float lead_in_blend_{0.3f};
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr plan_sub_;
+  // Debug: the passages found on each plan, as markers (publish_markers).
+  bool publish_markers_{false};
+  rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr marker_pub_;
+  void publishPassageMarkers(const std::string & frame);
   std::mutex plan_mutex_;
   nav_msgs::msg::Path::ConstSharedPtr plan_, plan_used_;
   nav_msgs::msg::OccupancyGrid::ConstSharedPtr map_used_;
