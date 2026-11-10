@@ -88,6 +88,9 @@ protected:
     std::vector<float> x, y, yaw;  // narrow stretch of the plan, zone map frame
     float in_axis, out_axis;       // direction at its entry and exit
     float width;                   // narrowest free width
+    float shift{0.0f};             // passage_centering offset applied to x / y, m (+ = left)
+    float plan_x0{0.0f}, plan_y0{0.0f};  // the plan's own entry point (before centering)
+    float free_lo{0.0f}, free_hi{0.0f};  // corridor free along the stretch, from the entry, m
     // The plan before the entry, up to approach_distance along it, farthest first: position,
     // smoothed direction and distance along the plan to the entry.
     std::vector<float> lead_x, lead_y, lead_yaw, lead_s;
@@ -111,6 +114,7 @@ protected:
   float heading_tolerance_{0.05f};
   float lateral_tolerance_{0.02f};
   float costmap_centering_{0.0f};
+  float passage_centering_{0.0f};
   float half_width_{0.19f};
   float repair_margin_{0.01f};
   float sweep_length_{0.36f};

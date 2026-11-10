@@ -84,6 +84,17 @@ void NarrowPassageCritic::initialize()
   // straight_lead_in >= approach_distance: the whole lead-in straight.
   getParam(straight_lead_in_, "straight_lead_in", 1.2f);
   getParam(lead_in_blend_, "lead_in_blend", 0.3f);
+  // Global-plan passage line: 0 = the plan's own points, 1 = the middle of the passage in the zone
+  // map (2026-11-09). The planner keeps the plan in the middle of the wider space before a doorway,
+  // not the doorway's: at the laundry doorway its line ran at y -0.40 (-0.46 on the lead-in) while
+  // the opening's centre is about -0.36, and the robot, held on that line, reached the mouth 7-10 cm
+  // off centre with ~7 cm a side to spare and stalled or backed out (3 of 4 passes on 11-09).
+  // costmap_centering does not apply in global-plan mode. The line goes to the middle of the
+  // corridor free along the whole narrow stretch at once (the free intervals across it intersected:
+  // per-point middles follow every 5 cm step of the zone map's jambs), straightened along the
+  // stretch's mean axis, so the straight lead-in (laid back from the entry) and the exit line up
+  // on the centre too. Fraction of the way from the plan's points: passage_centering.
+  getParam(passage_centering_, "passage_centering", 0.0f);
 
   auto node = parent_.lock();
   clock_ = node->get_clock();
@@ -318,7 +329,7 @@ void NarrowPassageCritic::computePassages(
   if (n < 3) {
     return;
   }
-  std::vector<float> px(n), py(n), yaw(n), width(n);
+  std::vector<float> px(n), py(n), yaw(n), width(n), lfree(n, -1.0f), rfree(n, -1.0f);
   std::vector<char> narrow(n, 0);
   for (int i = 0; i < n; ++i) {
     px[i] = static_cast<float>(plan.poses[i].pose.position.x);
@@ -332,6 +343,8 @@ void NarrowPassageCritic::computePassages(
     const float r = probeMap(map, px[i], py[i], -nx, -ny);
     width[i] = (l >= 0.0f && r >= 0.0f) ? l + r : 1e9f;
     narrow[i] = width[i] < narrow_width_;
+    lfree[i] = l;
+    rfree[i] = r;
   }
   for (int k = 0; k < n; ) {
     if (!narrow[k]) {++k; continue;}
@@ -359,6 +372,36 @@ void NarrowPassageCritic::computePassages(
       };
       p.in_axis = axis(k, 1);
       p.out_axis = axis(e - 1, -1);
+      if (passage_centering_ > 0.0f) {
+        // The corridor free along the whole stretch at once (the robot's body spans it): each
+        // point's free interval [o - r, o + l] across the passage, o = its offset from the entry
+        // along the mean axis' normal, intersected over the stretch; the line goes to its middle.
+        float cx = 0.0f, cy = 0.0f;
+        for (int i = k; i < e; ++i) {cx += std::cos(yaw[i]); cy += std::sin(yaw[i]);}
+        const float a = std::atan2(cy, cx), nx = -std::sin(a), ny = std::cos(a);
+        float lo = -1e9f, hi = 1e9f;
+        std::vector<float> o(e - k);
+        for (int i = k; i < e; ++i) {
+          o[i - k] = (px[i] - px[k]) * nx + (py[i] - py[k]) * ny;
+          lo = std::max(lo, o[i - k] - rfree[i]);
+          hi = std::min(hi, o[i - k] + lfree[i]);
+        }
+        p.plan_x0 = px[k];
+        p.plan_y0 = py[k];
+        p.free_lo = lo;
+        p.free_hi = hi;
+        if (hi > lo) {
+          const float c = 0.5f * (lo + hi);
+          float sum = 0.0f;
+          for (size_t j = 0; j < p.x.size(); ++j) {
+            const float sh = passage_centering_ * (c - o[j]);
+            p.x[j] += nx * sh;
+            p.y[j] += ny * sh;
+            sum += sh;
+          }
+          p.shift = sum / static_cast<float>(p.x.size());
+        }
+      }
       // The plan before the entry, farthest first. Direction over +-0.15 m of plan: Smac's 2D
       // path steps between grid directions point to point.
       std::vector<int> lead;
@@ -388,9 +431,16 @@ void NarrowPassageCritic::computePassages(
     publishPassageMarkers(map.header.frame_id);
   }
   if (log) {  // recomputed on every new zone map too (~1 Hz); only a new plan is worth a line
+    std::string shifts;
+    for (const auto & p : passages_) {
+      char buf[112];
+      std::snprintf(buf, sizeof(buf), "%s%.2f m, plan entry (%.2f, %.2f), free %+.3f..%+.3f, moved %+.3f m",
+        shifts.empty() ? "; " : ", ", p.width, p.plan_x0, p.plan_y0, p.free_lo, p.free_hi, p.shift);
+      shifts += buf;
+    }
     RCLCPP_INFO(
-      logger_, "NarrowPassageCritic: %zu narrow passage(s) on the new global plan (%d points)",
-      passages_.size(), n);
+      logger_, "NarrowPassageCritic: %zu narrow passage(s) on the new global plan (%d points)%s",
+      passages_.size(), n, shifts.c_str());
   }
 }
 
