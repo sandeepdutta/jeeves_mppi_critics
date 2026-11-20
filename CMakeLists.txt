@@ -30,6 +30,7 @@ add_library(jeeves_mppi_critics SHARED
   src/narrow_passage_critic.cpp
   src/path_heading_critic.cpp
   src/approach_speed_critic.cpp
+  src/heading_damping_critic.cpp
 )
 target_include_directories(jeeves_mppi_critics PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -51,6 +52,9 @@ ament_target_dependencies(critic_test rclcpp_lifecycle)
 add_executable(heading_test test/heading_test.cpp)
 target_link_libraries(heading_test jeeves_mppi_critics)
 ament_target_dependencies(heading_test rclcpp_lifecycle)
+add_executable(damping_test test/damping_test.cpp)
+target_link_libraries(damping_test jeeves_mppi_critics)
+ament_target_dependencies(damping_test rclcpp_lifecycle)
 add_executable(speed_test test/speed_test.cpp)
 target_link_libraries(speed_test jeeves_mppi_critics)
 ament_target_dependencies(speed_test rclcpp_lifecycle)
