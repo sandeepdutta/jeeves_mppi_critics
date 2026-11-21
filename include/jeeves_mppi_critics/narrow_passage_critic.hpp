@@ -136,6 +136,7 @@ protected:
   float global_activation_distance_{1.6f};
   float straight_lead_in_{1.2f};
   float lead_in_blend_{0.3f};
+  bool lead_in_line_yaw_{false};
   rclcpp::Subscription<nav_msgs::msg::Path>::SharedPtr plan_sub_;
   // Debug: the passages found on each plan, as markers (publish_markers).
   bool publish_markers_{false};

@@ -64,7 +64,9 @@ int main(int argc, char ** argv)
     const auto eq = a.find('=');
     const std::string key = "FollowPath.NarrowPassageCritic." + a.substr(0, eq);
     const std::string val = a.substr(eq + 1);
-    if (val.find('.') != std::string::npos) {
+    if (val == "true" || val == "false") {
+      overrides.emplace_back(key, val == "true");
+    } else if (val.find('.') != std::string::npos) {
       overrides.emplace_back(key, std::stod(val));
     } else {
       overrides.emplace_back(key, std::stoi(val));

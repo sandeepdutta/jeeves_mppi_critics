@@ -84,6 +84,15 @@ void NarrowPassageCritic::initialize()
   // straight_lead_in >= approach_distance: the whole lead-in straight.
   getParam(straight_lead_in_, "straight_lead_in", 1.2f);
   getParam(lead_in_blend_, "lead_in_blend", 0.3f);
+  // Lead-in yaw from the lead-in line itself (2026-11-21): the blend mixes the plan's points and
+  // the straight entry axis with one weight for the positions and the yaws, but where the plan
+  // bends before the entry the blended points run in another direction than the blended yaw
+  // (desk right, 11-20 12:26: the line ran -90..-122 deg where it asked for -131..-158). Every
+  // move along the line then pays heading and every turn to the asked heading pays lateral, and
+  // standing still at the lead-in's tail was cheapest (the robot rocked in place for 20 s).
+  // true: each lead-in point's yaw is the line's own direction over +-0.15 m of it (positions
+  // unchanged, so the line still arrives straight on the entry axis).
+  getParam(lead_in_line_yaw_, "lead_in_line_yaw", false);
   // Global-plan passage line: 0 = the plan's own points, 1 = the middle of the passage in the zone
   // map (2026-11-09). The planner keeps the plan in the middle of the wider space before a doorway,
   // not the doorway's: at the laundry doorway its line ran at y -0.40 (-0.46 on the lead-in) while
@@ -570,12 +579,23 @@ bool NarrowPassageCritic::findGlobalZone(const CriticData & data)
         ramp.push_back(1.0f - d / approach_distance_);
       }
     }
+    const size_t n_lead = tx.size();
     for (size_t i = 0; i < p.x.size(); ++i) {
       toLocal(p.x[i], p.y[i], lx, ly);
       tx.push_back(lx);
       ty.push_back(ly);
       yaw.push_back(p.yaw[i] - dyaw);
       ramp.push_back(1.0f);
+    }
+    if (lead_in_line_yaw_ && straight_lead_in_ < approach_distance_) {
+      // The lead-in's own direction over +-0.15 m of the line (into the passage's points too).
+      const size_t n = tx.size();
+      for (size_t i = 0; i < n_lead; ++i) {
+        size_t j0 = i, j1 = i;
+        while (j0 > 0 && std::hypot(tx[j0 - 1] - tx[i], ty[j0 - 1] - ty[i]) <= 0.15f) {--j0;}
+        while (j1 + 1 < n && std::hypot(tx[j1 + 1] - tx[i], ty[j1 + 1] - ty[i]) <= 0.15f) {++j1;}
+        if (j1 > j0) {yaw[i] = std::atan2(ty[j1] - ty[j0], tx[j1] - tx[j0]);}
+      }
     }
     toLocal(p.x.back(), p.y.back(), lx, ly);
     for (float d = step; d <= exit_distance_ + step + 1e-3f; d += step) {
