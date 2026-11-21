@@ -3,7 +3,7 @@
 <package format="3">
   <name>jeeves_mppi_critics</name>
   <version>0.1.0</version>
-  <description>Jeeves-specific critics for Nav2's MPPI controller</description>
+  <description>Additional critics for the Nav2 MPPI controller: narrow passages, heading along the path in either direction of travel, speed ahead of the goal and turns, and damping of the heading swing caused by the turn delay.</description>
   <maintainer email="quark01@gmail.com">Sandeep</maintainer>
   <license>Apache-2.0</license>
 
@@ -19,6 +19,9 @@
   <depend>tf2_ros</depend>
   <depend>xtensor</depend>
   <depend>xsimd</depend>
+
+  <test_depend>ament_lint_auto</test_depend>
+  <test_depend>ament_lint_common</test_depend>
 
   <export>
     <build_type>ament_cmake</build_type>

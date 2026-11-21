@@ -1,13 +1,37 @@
-// Offline check of NarrowPassageCritic on a snapshot pulled from a bag
-// (nav2_debug/critic_test/extract.py): the local costmap, the plan in odom and the robot pose.
-// Rolls out a fan of constant (vx, wz) trajectories like MPPI's, marks the ones whose footprint
-// hits a lethal cell, scores all of them with the critic, and prints how the collision-free
-// ones rank.
+// Copyright (c) 2026 Sandeep Dutta
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Offline check of NarrowPassageCritic on a snapshot (e.g. extracted from a rosbag): the local
+// costmap, the path in the costmap's frame (e.g. odom) and the robot pose. Rolls out a fan of
+// constant (vx, wz) trajectories like MPPI's, marks the ones whose footprint hits a lethal cell,
+// scores all of them with the critic, and prints how the collision-free ones rank.
 //
 //   critic_test SNAPSHOT.txt [param=value ...]     e.g. narrow_width=0.8 costmap_centering=0.5
 //
-// CRITIC_TEST_MAP=map.txt also gives the critic a zone map (extract.py --map): "W H res ox oy",
-// the W*H cells, then the odom -> map transform "x y yaw".
+// SNAPSHOT.txt (whitespace separated): "W H res ox oy", the W*H costmap cells as OccupancyGrid
+// values (row by row), the robot pose "x y yaw", then "N" and N path points "x y".
+// param=value overrides a critic parameter: true / false is a bool, a value with a '.' a double,
+// anything else an int.
+//
+// Environment variables:
+//   CRITIC_TEST_MAP=map.txt   also gives the critic a zone map: "W H res ox oy", the W*H cells,
+//                             then the costmap frame -> map transform "x y yaw".
+//   CRITIC_TEST_GLOBAL=1      (with CRITIC_TEST_MAP) also gives it the snapshot's path as the
+//                             global plan, for global-plan mode.
+//   CRITIC_TEST_TRAJ, _OUT    score given trajectories instead of the fan (see below).
+//   CRITIC_TEST_ZONE=1        print the target line with each point's clearance.
+//   CRITIC_TEST_VX=v          also list every rollout at forward speed v.
 
 #include <cmath>
 #include <cstdio>
@@ -26,6 +50,8 @@
 
 namespace mppi::critics
 {
+// Exposes the protected state of the critic and wires it up without a controller_server: the
+// fields CriticFunction::on_configure() would set are assigned directly.
 class NarrowPassageCriticTest : public NarrowPassageCritic
 {
 public:
@@ -88,7 +114,11 @@ int main(int argc, char ** argv)
   grid.info.origin.position.x = ox;
   grid.info.origin.position.y = oy;
   grid.data.resize(W * H);
-  for (auto & v : grid.data) {int c; f >> c; v = static_cast<int8_t>(c);}
+  for (auto & v : grid.data) {
+    int c;
+    f >> c;
+    v = static_cast<int8_t>(c);
+  }
   nav2_costmap_2d::Costmap2D costmap(grid);
   float rx, ry, ryaw;
   f >> rx >> ry >> ryaw;
@@ -96,7 +126,9 @@ int main(int argc, char ** argv)
   f >> n;
   mppi::models::Path path;
   path.reset(n);
-  for (int i = 0; i < n; ++i) {f >> path.x(i) >> path.y(i);}
+  for (int i = 0; i < n; ++i) {
+    f >> path.x(i) >> path.y(i);
+  }
 
   mppi::ParametersHandler ph(node);
   mppi::critics::NarrowPassageCriticTest critic;
@@ -108,13 +140,17 @@ int main(int argc, char ** argv)
     m->info.origin.position.y;
     m->header.frame_id = "map";
     m->data.resize(m->info.width * m->info.height);
-    for (auto & v : m->data) {int c; mf >> c; v = static_cast<int8_t>(c);}
+    for (auto & v : m->data) {
+      int c;
+      mf >> c;
+      v = static_cast<int8_t>(c);
+    }
     float zx, zy, zyaw;
     mf >> zx >> zy >> zyaw;
     critic.setZoneMap(m);
     critic.setZoneTransform(zx, zy, zyaw);
-    // CRITIC_TEST_GLOBAL: also give the critic the snapshot's global plan, moved into the map frame
-    // with the same odom -> map transform.
+    // CRITIC_TEST_GLOBAL: also give the critic the snapshot's path as the global plan, moved into
+    // the map frame with the same costmap frame -> map transform.
     if (std::getenv("CRITIC_TEST_GLOBAL")) {
       auto plan = std::make_shared<nav_msgs::msg::Path>();
       plan->header.frame_id = "map";
@@ -132,8 +168,9 @@ int main(int argc, char ** argv)
   }
 
   // CRITIC_TEST_TRAJ=in.txt CRITIC_TEST_OUT=out.txt: score given trajectories instead of the fan
-  // (nav2_debug/critic_balance.py). in.txt: "B T" then B*T lines "x y yaw" (odom), trajectory by
-  // trajectory; out.txt: one cost per trajectory.
+  // (e.g. trajectories recorded from MPPI, to compare the critic with others). in.txt: "B T" then
+  // B*T lines "x y yaw" (costmap frame), trajectory by trajectory; out.txt (default stdout): one
+  // cost per trajectory.
   if (const char * traj_file = std::getenv("CRITIC_TEST_TRAJ")) {
     std::ifstream tf(traj_file);
     unsigned int B, T;
@@ -141,7 +178,9 @@ int main(int argc, char ** argv)
     mppi::models::Trajectories traj;
     traj.reset(B, T);
     for (unsigned int b = 0; b < B; ++b) {
-      for (unsigned int t = 0; t < T; ++t) {tf >> traj.x(b, t) >> traj.y(b, t) >> traj.yaws(b, t);}
+      for (unsigned int t = 0; t < T; ++t) {
+        tf >> traj.x(b, t) >> traj.y(b, t) >> traj.yaws(b, t);
+      }
     }
     mppi::models::State state;
     state.reset(B, T);
@@ -157,25 +196,33 @@ int main(int argc, char ** argv)
     mppi::CriticData data{state, traj, path, goal, costs, model_dt, false, nullptr, nullptr,
       std::nullopt, std::nullopt};
     critic.score(data);
-    std::ofstream out(std::getenv("CRITIC_TEST_OUT") ? std::getenv("CRITIC_TEST_OUT") : "/dev/stdout");
-    for (unsigned int b = 0; b < B; ++b) {out << costs(b) << "\n";}
-    std::fprintf(stderr, "zone %zu points, narrowest %.2f m\n", critic.zoneSize(), critic.minWidth());
+    std::ofstream out(
+      std::getenv("CRITIC_TEST_OUT") ? std::getenv("CRITIC_TEST_OUT") : "/dev/stdout");
+    for (unsigned int b = 0; b < B; ++b) {
+      out << costs(b) << "\n";
+    }
+    std::fprintf(
+      stderr, "zone %zu points, narrowest %.2f m\n", critic.zoneSize(), critic.minWidth());
     rclcpp::shutdown();
     return 0;
   }
 
-  // Fan of constant-command rollouts, MPPI's horizon (56 x 0.05 s).
+  // Fan of constant-command rollouts over an MPPI-like horizon (56 x 0.05 s), 13 speeds x 13 turn
+  // rates.
   const int T = 56;
   const float dt = 0.05f;
   std::vector<std::pair<float, float>> cmds;
   for (float vx = -0.30f; vx <= 0.301f; vx += 0.05f) {
-    for (float wz = -0.90f; wz <= 0.901f; wz += 0.15f) {cmds.emplace_back(vx, wz);}
+    for (float wz = -0.90f; wz <= 0.901f; wz += 0.15f) {
+      cmds.emplace_back(vx, wz);
+    }
   }
   const unsigned int B = cmds.size();
   mppi::models::Trajectories traj;
   traj.reset(B, T);
   std::vector<bool> hits(B, false);
-  // Jeeves footprint, base_link frame.
+  // Example rectangular footprint, base_link frame, m: rear edge, front edge, half width. The
+  // collision check samples it on a 0.025 m grid every 4th trajectory point.
   const float fx0 = -0.36f, fx1 = 0.16f, fy = 0.19f;
   for (unsigned int b = 0; b < B; ++b) {
     float x = rx, y = ry, th = ryaw;
@@ -217,19 +264,23 @@ int main(int argc, char ** argv)
   mppi::CriticData data{state, traj, path, goal, costs, model_dt, false, nullptr, nullptr,
     std::nullopt, std::nullopt};
   critic.score(data);
-  // Timing at MPPI's batch size: the fan is 169 rollouts, so score it 5 times (845).
+  // Timing at a typical MPPI batch size: the fan is 169 rollouts, so 5 times its scoring time
+  // (~845 rollouts), averaged over 50 runs.
   {
     xt::xtensor<float, 1> c2 = xt::zeros<float>({B});
     mppi::CriticData d2{state, traj, path, goal, c2, model_dt, false, nullptr, nullptr,
       std::nullopt, std::nullopt};
     const auto t0 = std::chrono::steady_clock::now();
-    for (int r = 0; r < 50; ++r) {critic.score(d2);}
+    for (int r = 0; r < 50; ++r) {
+      critic.score(d2);
+    }
     const double ms = std::chrono::duration<double, std::milli>(
       std::chrono::steady_clock::now() - t0).count() / 50.0 * 5.0;
     std::printf("score() at ~845 rollouts: %.2f ms\n", ms);
   }
 
-  std::printf("robot (%.2f, %.2f, %.0f deg)  zone %zu points  narrowest %.2f m  repaired %d\n", rx, ry,
+  std::printf(
+    "robot (%.2f, %.2f, %.0f deg)  zone %zu points  narrowest %.2f m  repaired %d\n", rx, ry,
     ryaw * 180.0 / M_PI, critic.zoneSize(), critic.minWidth(), critic.repaired());
   if (std::getenv("CRITIC_TEST_ZONE")) {
     // The target line, with how close the robot on it would come to a lethal cell.
@@ -248,10 +299,14 @@ int main(int argc, char ** argv)
     }
   }
   std::vector<unsigned int> order(B);
-  for (unsigned int b = 0; b < B; ++b) {order[b] = b;}
+  for (unsigned int b = 0; b < B; ++b) {
+    order[b] = b;
+  }
   std::sort(order.begin(), order.end(), [&](auto a, auto b) {return costs(a) < costs(b);});
   int free = 0;
-  for (unsigned int b = 0; b < B; ++b) {free += !hits[b];}
+  for (unsigned int b = 0; b < B; ++b) {
+    free += !hits[b];
+  }
   std::printf("%d of %u rollouts collision-free; best collision-free by critic cost:\n", free, B);
   int shown = 0;
   for (auto b : order) {
@@ -267,8 +322,10 @@ int main(int argc, char ** argv)
     std::printf("rollouts at vx %+.2f:\n", v);
     for (auto b : order) {
       if (std::fabs(cmds[b].first - v) > 1e-3f) {continue;}
-      std::printf("  wz %+.2f  cost %7.2f %s end (%.2f, %.2f, %.0f deg)\n", cmds[b].second, costs(b),
-        hits[b] ? "HIT" : "   ", traj.x(b, T - 1), traj.y(b, T - 1), traj.yaws(b, T - 1) * 180.0 / M_PI);
+      std::printf(
+        "  wz %+.2f  cost %7.2f %s end (%.2f, %.2f, %.0f deg)\n", cmds[b].second, costs(b),
+        hits[b] ? "HIT" : "   ", traj.x(b, T - 1), traj.y(b, T - 1),
+        traj.yaws(b, T - 1) * 180.0 / M_PI);
     }
   }
   std::printf("worst collision-free:\n");

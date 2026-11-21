@@ -1,3 +1,17 @@
+// Copyright (c) 2026 Sandeep Dutta
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 #include "jeeves_mppi_critics/narrow_passage_critic.hpp"
 
 #include <algorithm>
@@ -14,6 +28,7 @@ namespace mppi::critics
 
 namespace
 {
+// Signed angle a - b, wrapped to [-pi, pi), rad.
 float angleDiff(float a, float b)
 {
   float d = std::fmod(a - b + static_cast<float>(M_PI), 2.0f * static_cast<float>(M_PI));
@@ -22,48 +37,75 @@ float angleDiff(float a, float b)
 }
 }  // namespace
 
+// Reads the parameters. Only when a zone map or global plan topic is configured, creates a private
+// node with its own single-threaded executor and thread for those subscriptions (and the optional
+// marker publisher), so the controller's own executor is never involved.
 void NarrowPassageCritic::initialize()
 {
   auto getParam = parameters_handler_->getParamGetter(name_);
+  // Power of the heading error term. 2 (quadratic): small heading errors cost little, large ones
+  // a lot, so the robot is not pushed around near the line but cannot ignore a crooked entry.
   getParam(power_, "cost_power", 2);
+  // Weight of the heading term, per rad^cost_power, averaged over the evaluated trajectory points.
   getParam(weight_, "cost_weight", 40.0f);
-  // Per point, lateral offset counts as (offset / 0.1 m)^2 times this.
+  // Weight of the lateral term: per point, the lateral offset counts as (offset / 0.1 m)^2 times
+  // this. At the defaults a 0.1 m offset costs as much as a 0.5 rad heading error (40 * 0.5^2).
   getParam(lateral_weight_, "lateral_weight", 10.0f);
-  // Free width, lethal to lethal, below which a stretch of path is a narrow passage, m.
+  // Free width, lethal cell to lethal cell perpendicular to the path, below which a stretch of path
+  // is a narrow passage, m. Set it to the width below which the robot can no longer turn freely;
+  // the default suits a small indoor robot (about twice its width).
   getParam(narrow_width_, "narrow_width", 0.75f);
-  // How far to each side to look for a wall, m. Must be over narrow_width / 2.
+  // How far to each side to look for a wall, m. Must be over narrow_width / 2, or a path through
+  // the middle of a passage never sees both walls; longer probes only cost time.
   getParam(max_probe_, "max_probe", 0.6f);
-  // How far along the path ahead of the robot to look for a passage, m.
+  // Local-costmap mode: how far along the path ahead of the robot to look for a passage, m. It
+  // should cover approach_distance plus a passage's length, and stay within the local costmap.
   getParam(lookahead_distance_, "lookahead_distance", 1.6f);
-  // Length of path before a narrow stretch over which the weight ramps 0 -> 1, m.
+  // Length of path before a narrow stretch over which the weight ramps 0 -> 1, m: the robot lines
+  // up while it still has room to turn. Longer corrects larger entry offsets.
   getParam(approach_distance_, "approach_distance", 0.7f);
-  // Length of path after a narrow stretch still at full weight, m: the rear overhang is still in
-  // the passage after base_link leaves it.
+  // Length of path after a narrow stretch still at full weight, m: the part of the body behind
+  // base_link (e.g. a rear overhang) is still in the passage after base_link leaves it. At least
+  // the footprint's reach behind base_link.
   getParam(exit_distance_, "exit_distance", 0.4f);
-  // Lateral offset from the path beyond which a point counts as off the path: worst heading,
-  // lateral offset capped here, m.
+  // Lateral offset from the target line beyond which a point counts as off it, m: it is charged
+  // the worst heading error (pi/2) and its lateral offset is capped here, so a trajectory cannot
+  // escape the cost by leaving the line sideways and the cost stays bounded.
   getParam(zone_radius_, "zone_radius", 0.4f);
+  // Heading error (rad) and lateral offset (m) that are not charged, so cell-sized noise in the
+  // target line does not make the robot hunt around it.
   getParam(heading_tolerance_, "heading_tolerance", 0.05f);
   getParam(lateral_tolerance_, "lateral_tolerance", 0.02f);
-  // 0: the target line is the global path. 1: the centre of the gap the local costmap sees.
+  // Local-costmap mode: 0 = the target line is the path, 1 = the centre of the gap the local
+  // costmap sees on the narrow stretch (for when the global map is offset from what the sensors
+  // see). Off by default, so the line is the path unless asked. Not used in global-plan
+  // mode (see passage_centering).
   getParam(costmap_centering_, "costmap_centering", 0.0f);
-  // Path-in-collision fallback: where the global path on a narrow stretch is closer than
-  // half_width + repair_margin to a wall in the local costmap (the robot on it would touch), the
-  // target there is the centre of the gap the local costmap sees instead, whatever
-  // costmap_centering says. Localization corrections move the global path against the real
-  // doorway by 5-10 cm; following it into a jamb stalled the robot for ~50 s (2026-10-25).
+  // Target repair (path-in-collision fallback, both modes): where the robot on the target line
+  // would come closer than half_width + repair_margin to a lethal cell (see sweep_length), the line
+  // there moves away from that wall, as far as the other side allows, whatever costmap_centering
+  // says. Localization corrections can shift the global path against the real passage by several
+  // cm, and following the plan's offset line into a jamb can stall the robot.
+  // half_width: half the robot's width plus any footprint padding, as the collision check sees
+  // it, m. repair_margin: extra clearance on top, m.
   getParam(half_width_, "half_width", 0.19f);
   getParam(repair_margin_, "repair_margin", 0.01f);
-  // How far the robot's body reaches ahead of / behind base_link along the line, m (Jeeves: 0.16
-  // front, 0.36 rear; it drives both ways, so the longer one).
+  // How far the robot's body reaches ahead of / behind base_link along the line, m: the longer of
+  // the two for a robot that drives both ways (e.g. 0.36 for a base_link 0.16 m from the front
+  // edge and 0.36 m from the rear edge). The repair checks walls over this length either way.
   getParam(sweep_length_, "sweep_length", 0.36f);
+  // Minimum number of consecutive narrow path points for a passage: one noisy cell is not one.
   getParam(min_narrow_points_, "min_narrow_points", 2);
+  // Evaluate every n-th trajectory point, as the stock path critics do (compute time).
   getParam(trajectory_point_step_, "trajectory_point_step", 4);
-  // Off within this distance of the goal, so the goal critics finish a goal set in a doorway.
+  // Off within this distance of the goal, m, so the goal critics can finish a goal set inside a
+  // passage.
   getParam(threshold_to_consider_, "threshold_to_consider", 0.3f);
 
   // OccupancyGrid in a fixed frame whose lethal cells also count as walls ("" = local costmap
-  // only), and the occupancy value from which a cell is lethal.
+  // only), e.g. a persistent map that keeps both sides of a passage when one is out of the
+  // sensors' view; and the occupancy value (0..100) from which a cell is lethal (65: the usual
+  // occupied threshold of map_server).
   getParam(zone_map_topic_, "zone_map_topic", std::string(""));
   getParam(zone_map_lethal_, "zone_map_lethal", 65);
 
@@ -73,44 +115,49 @@ void NarrowPassageCritic::initialize()
   // Debug: publish the passages found on each global plan on /narrow_passage_critic/passages
   // (MarkerArray, zone map frame): red = narrow stretch, yellow = lead-in, text = narrowest width.
   getParam(publish_markers_, "publish_markers", false);
-  // A passage takes part when the robot is within this distance of its target line, m.
+  // A passage takes part when the robot is within this distance of its target line, m. The
+  // default matches lookahead_distance, so both modes pick up a passage at a similar range.
   getParam(global_activation_distance_, "global_activation_distance", 1.6f);
-  // Global-plan lead-in: straight on the passage's entry axis for this far before the entry, m,
-  // then over lead_in_blend over to the plan's own points, which it follows for the rest of
-  // approach_distance. The straight part lines the robot up where the planner's path bends right
-  // at the passage; further out a straight line leaves the plan wherever it bends before the
-  // passage, and the critic then pulls against the path critics (2026-10-26: 35-105 s stalls in the
-  // laundry, the robot held at the doorway's entry heading 1 m early, 0.3 m off the plan).
-  // straight_lead_in >= approach_distance: the whole lead-in straight.
+  // Global-plan lead-in: straight on the passage's entry axis for straight_lead_in before the
+  // entry, m, then blending over lead_in_blend (m) into the plan's own points, which it follows for
+  // the rest of approach_distance. The straight part lines the robot up where the planner's path
+  // bends right at the passage (e.g. a path planned for a robot that turns in place). Further out
+  // a straight line leaves the plan wherever it bends before the passage, and the critic then
+  // pulls against the path critics: the robot can be held at the entry heading too early, off the
+  // plan, and stall. straight_lead_in >= approach_distance (the default) makes the whole lead-in
+  // straight; lead_in_blend and lead_in_line_yaw then have no effect. Where plans bend before
+  // passages, about the robot's length is a reasonable straight_lead_in.
   getParam(straight_lead_in_, "straight_lead_in", 1.2f);
   getParam(lead_in_blend_, "lead_in_blend", 0.3f);
-  // Lead-in yaw from the lead-in line itself (2026-11-21): the blend mixes the plan's points and
-  // the straight entry axis with one weight for the positions and the yaws, but where the plan
-  // bends before the entry the blended points run in another direction than the blended yaw
-  // (desk right, 11-20 12:26: the line ran -90..-122 deg where it asked for -131..-158). Every
-  // move along the line then pays heading and every turn to the asked heading pays lateral, and
-  // standing still at the lead-in's tail was cheapest (the robot rocked in place for 20 s).
-  // true: each lead-in point's yaw is the line's own direction over +-0.15 m of it (positions
-  // unchanged, so the line still arrives straight on the entry axis).
+  // Lead-in yaw from the lead-in line itself (option, off by default). The blend mixes the plan's
+  // points and the straight entry axis with one weight for both the positions and the yaws, so
+  // where the plan bends before the entry the blended points can run in another direction than
+  // the blended yaw. Every move along the line then pays heading cost and every turn to the asked
+  // heading pays lateral cost, and standing still at the lead-in's tail can be the cheapest
+  // choice. true: each lead-in point's yaw is the line's own direction over +-0.15 m of it
+  // (positions unchanged, so the line still arrives straight on the entry axis). In tests this
+  // removed such stalls, but it can make tight passages reached through a bend worse: the blended
+  // yaw pre-rotates the robot before the corner, the line's own direction does not. Only used
+  // when straight_lead_in < approach_distance.
   getParam(lead_in_line_yaw_, "lead_in_line_yaw", false);
   // Global-plan passage line: 0 = the plan's own points, 1 = the middle of the passage in the zone
-  // map (2026-11-09). The planner keeps the plan in the middle of the wider space before a doorway,
-  // not the doorway's: at the laundry doorway its line ran at y -0.40 (-0.46 on the lead-in) while
-  // the opening's centre is about -0.36, and the robot, held on that line, reached the mouth 7-10 cm
-  // off centre with ~7 cm a side to spare and stalled or backed out (3 of 4 passes on 11-09).
-  // costmap_centering does not apply in global-plan mode. The line goes to the middle of the
-  // corridor free along the whole narrow stretch at once (the free intervals across it intersected:
-  // per-point middles follow every 5 cm step of the zone map's jambs), straightened along the
-  // stretch's mean axis, so the straight lead-in (laid back from the entry) and the exit line up
-  // on the centre too. Fraction of the way from the plan's points: passage_centering.
+  // map. A planner tends to keep its path in the middle of the wider space before a passage rather
+  // than in the passage's own middle, so a robot held on the plan's line can reach the entry
+  // several cm off centre with little to spare on one side. costmap_centering does not apply in
+  // global-plan mode. The line goes to the middle of the corridor free along the whole narrow
+  // stretch at once (the free intervals across it intersected; per-point middles would follow
+  // every cell step of the map's walls), shifted along the normal of the stretch's mean axis (at
+  // 1 the stretch becomes straight along that axis), so the straight lead-in (laid back from the
+  // entry) and the exit line up on the centre too. Values in between: the fraction of the way from
+  // the plan's points. Off by default, so the plan is followed unchanged unless asked.
   getParam(passage_centering_, "passage_centering", 0.0f);
 
   auto node = parent_.lock();
   clock_ = node->get_clock();
   // The subscriptions live on a private node spun by its own thread, not on the controller's node:
-  // with them on controller_server, it stopped acknowledging follow_path goals (2026-10-26). The
-  // node ignores the launch's global arguments (its __node remap would make it a second
-  // "controller_server") and takes use_sim_time from the controller.
+  // subscriptions added to controller_server's node can keep it from acknowledging follow_path
+  // goals. The node ignores the process's global arguments (a __node remap would give it the
+  // controller's name) and takes use_sim_time from the controller.
   if (!zone_map_topic_.empty() || !global_plan_topic_.empty()) {
     rclcpp::NodeOptions opts;
     opts.use_global_arguments(false);
@@ -143,11 +190,12 @@ void NarrowPassageCritic::initialize()
   }
   RCLCPP_INFO(
     logger_, "NarrowPassageCritic: narrow below %.2f m, approach %.2f m, exit %.2f m, weight %.1f, "
-    "lateral %.1f, centering %.2f, zone map '%s', global plan '%s'", narrow_width_, approach_distance_,
-    exit_distance_, weight_, lateral_weight_, costmap_centering_, zone_map_topic_.c_str(),
-    global_plan_topic_.c_str());
+    "lateral %.1f, centering %.2f, zone map '%s', global plan '%s'",
+    narrow_width_, approach_distance_, exit_distance_, weight_, lateral_weight_, costmap_centering_,
+    zone_map_topic_.c_str(), global_plan_topic_.c_str());
 }
 
+// Stops the private executor and waits for its thread, so no callback runs on a destroyed critic.
 NarrowPassageCritic::~NarrowPassageCritic()
 {
   if (sub_exec_) {
@@ -158,12 +206,15 @@ NarrowPassageCritic::~NarrowPassageCritic()
   }
 }
 
+// Subscription thread: only swaps the pointer; the control thread takes it in
+// updateZoneTransform().
 void NarrowPassageCritic::setZoneMap(nav_msgs::msg::OccupancyGrid::ConstSharedPtr map)
 {
   std::lock_guard<std::mutex> lock(zone_map_mutex_);
   zone_map_ = map;
 }
 
+// Pins the transform (offline tests); updateZoneTransform() then no longer looks it up in TF.
 void NarrowPassageCritic::setZoneTransform(float x, float y, float yaw)
 {
   fixed_zone_tf_ = true;
@@ -173,6 +224,10 @@ void NarrowPassageCritic::setZoneTransform(float x, float y, float yaw)
   zt_s_ = std::sin(yaw);
 }
 
+// Takes one snapshot of the latest zone map for the whole cycle, so every probe and the
+// global-plan mode see the same map, then the costmap frame -> zone map frame transform (pinned,
+// or the latest in TF). Only the yaw of the rotation is used: both frames are planar. Without a
+// transform the snapshot is dropped, so probe() falls back to the local costmap alone.
 bool NarrowPassageCritic::updateZoneTransform()
 {
   {
@@ -209,6 +264,8 @@ bool NarrowPassageCritic::updateZoneTransform()
   }
 }
 
+// A wall in either source counts (the nearer one wins), so a side present in only one of them
+// still closes the passage.
 float NarrowPassageCritic::probe(float x, float y, float dx, float dy) const
 {
   const float a = probeCostmap(x, y, dx, dy);
@@ -221,6 +278,8 @@ float NarrowPassageCritic::probe(float x, float y, float dx, float dy) const
   return std::min(a, b);
 }
 
+// Ray march in steps of one map cell, starting half a cell out, after moving the start point and
+// direction into the map's frame. Leaving the map counts as no wall.
 float NarrowPassageCritic::probeZoneMap(float x, float y, float dx, float dy) const
 {
   const auto & m = *zone_map_cycle_;
@@ -244,6 +303,8 @@ float NarrowPassageCritic::probeZoneMap(float x, float y, float dx, float dy) co
   return -1.0f;
 }
 
+// The same ray march in the local costmap. Only LETHAL_OBSTACLE counts as a wall (not inflation
+// or unknown space), so widths are measured wall to wall, independent of the inflation settings.
 float NarrowPassageCritic::probeCostmap(float x, float y, float dx, float dy) const
 {
   const float res = static_cast<float>(costmap_->getResolution());
@@ -259,6 +320,11 @@ float NarrowPassageCritic::probeCostmap(float x, float y, float dx, float dy) co
   return -1.0f;
 }
 
+// For each weighted point: the nearest wall on each side over the robot's length; with one side
+// too close, a shift away by the missing clearance, limited by the clearance left on the other
+// side; with both too close, the middle if the robot fits at all, else no change (the passage is
+// too narrow for the robot, and collision avoidance is CostCritic's job). Points moved are
+// counted in repaired_ for the log.
 void NarrowPassageCritic::repairTargets(
   std::vector<float> & tx, std::vector<float> & ty, const std::vector<float> & yaw,
   const std::vector<float> & ramp)
@@ -266,7 +332,7 @@ void NarrowPassageCritic::repairTargets(
   const float need = half_width_ + repair_margin_;
   const int m = static_cast<int>(tx.size());
   // Path-in-collision fallback on the whole weighted target line, lead-in and exit included (a
-  // jamb corner beside the lead-in has no wall opposite, so the narrow test never sees it): where
+  // wall corner beside the lead-in has no wall opposite, so the narrow test never sees it): where
   // the robot on the line would come closer than `need` to a lethal cell on one side, move the
   // line away from it, as far as the other side allows; with both sides too close, to the middle.
   for (int k = 0; k < m; ++k) {
@@ -274,8 +340,8 @@ void NarrowPassageCritic::repairTargets(
     const float nx = -std::sin(yaw[k]), ny = std::cos(yaw[k]);
     const float ax = std::cos(yaw[k]), ay = std::sin(yaw[k]);
     // Nearest wall each side over the robot's length: the body is up to sweep_length ahead of or
-    // behind base_link (either way, it drives both directions), so a jamb corner just ahead or
-    // behind the point is beside the robot when it is here.
+    // behind base_link (either way, for a robot that drives both directions), so a wall corner
+    // just ahead of or behind the point is beside the robot when base_link is here.
     float left = -1.0f, right = -1.0f;
     for (float a = -sweep_length_; a <= sweep_length_ + 1e-3f; a += 0.05f) {
       const float l = probe(tx[k] + ax * a, ty[k] + ay * a, nx, ny);
@@ -301,15 +367,16 @@ void NarrowPassageCritic::repairTargets(
     ty[k] += ny * off;
     ++repaired_;
   }
-
 }
 
+// Subscription thread: only swaps the pointer; findGlobalZone() takes it on the control thread.
 void NarrowPassageCritic::setGlobalPlan(nav_msgs::msg::Path::ConstSharedPtr plan)
 {
   std::lock_guard<std::mutex> lock(plan_mutex_);
   plan_ = plan;
 }
 
+// The zone map ray march without a frame change: global-plan mode works in the map's own frame.
 float NarrowPassageCritic::probeMap(
   const nav_msgs::msg::OccupancyGrid & m, float x, float y, float dx, float dy) const
 {
@@ -330,6 +397,16 @@ float NarrowPassageCritic::probeMap(
   return -1.0f;
 }
 
+// Once per plan (and per new zone map):
+// 1. Per plan point: direction from its neighbours, free distance left / right in the zone map,
+//    width and narrow flag (a side without a wall within max_probe is never narrow).
+// 2. Each run of at least min_narrow_points narrow points becomes a Passage: its points, narrowest
+//    width, and the mean direction over its first / last 0.2 m as entry / exit axes.
+// 3. With passage_centering, the stretch moves towards the middle of the corridor free along all
+//    of its points.
+// 4. The plan before the entry, up to approach_distance along it, is kept with a smoothed
+//    direction for the lead-in.
+// Then the markers (if enabled) and, for a new plan, one log line.
 void NarrowPassageCritic::computePassages(
   const nav_msgs::msg::Path & plan, const nav_msgs::msg::OccupancyGrid & map, bool log)
 {
@@ -370,15 +447,15 @@ void NarrowPassageCritic::computePassages(
       }
       // Axis at each end: mean direction over the first / last 0.2 m of the stretch.
       auto axis = [&](int from, int step) {
-        float cx = 0.0f, cy = 0.0f;
-        for (int i = from; i >= k && i < e &&
-          std::hypot(px[i] - px[from], py[i] - py[from]) <= 0.2f; i += step)
-        {
-          cx += std::cos(yaw[i]);
-          cy += std::sin(yaw[i]);
-        }
-        return std::atan2(cy, cx);
-      };
+          float cx = 0.0f, cy = 0.0f;
+          for (int i = from; i >= k && i < e &&
+            std::hypot(px[i] - px[from], py[i] - py[from]) <= 0.2f; i += step)
+          {
+            cx += std::cos(yaw[i]);
+            cy += std::sin(yaw[i]);
+          }
+          return std::atan2(cy, cx);
+        };
       p.in_axis = axis(k, 1);
       p.out_axis = axis(e - 1, -1);
       if (passage_centering_ > 0.0f) {
@@ -386,7 +463,10 @@ void NarrowPassageCritic::computePassages(
         // point's free interval [o - r, o + l] across the passage, o = its offset from the entry
         // along the mean axis' normal, intersected over the stretch; the line goes to its middle.
         float cx = 0.0f, cy = 0.0f;
-        for (int i = k; i < e; ++i) {cx += std::cos(yaw[i]); cy += std::sin(yaw[i]);}
+        for (int i = k; i < e; ++i) {
+          cx += std::cos(yaw[i]);
+          cy += std::sin(yaw[i]);
+        }
         const float a = std::atan2(cy, cx), nx = -std::sin(a), ny = std::cos(a);
         float lo = -1e9f, hi = 1e9f;
         std::vector<float> o(e - k);
@@ -411,8 +491,8 @@ void NarrowPassageCritic::computePassages(
           p.shift = sum / static_cast<float>(p.x.size());
         }
       }
-      // The plan before the entry, farthest first. Direction over +-0.15 m of plan: Smac's 2D
-      // path steps between grid directions point to point.
+      // The plan before the entry, farthest first. Direction over +-0.15 m of plan: a grid
+      // planner's path changes between grid directions from point to point.
       std::vector<int> lead;
       float s_acc = 0.0f;
       for (int i = k - 1; i >= 0; --i) {
@@ -439,11 +519,12 @@ void NarrowPassageCritic::computePassages(
   if (marker_pub_) {
     publishPassageMarkers(map.header.frame_id);
   }
-  if (log) {  // recomputed on every new zone map too (~1 Hz); only a new plan is worth a line
+  if (log) {  // also recomputed on every new zone map; only a new plan is worth a log line
     std::string shifts;
     for (const auto & p : passages_) {
       char buf[112];
-      std::snprintf(buf, sizeof(buf), "%s%.2f m, plan entry (%.2f, %.2f), free %+.3f..%+.3f, moved %+.3f m",
+      std::snprintf(
+        buf, sizeof(buf), "%s%.2f m, plan entry (%.2f, %.2f), free %+.3f..%+.3f, moved %+.3f m",
         shifts.empty() ? "; " : ", ", p.width, p.plan_x0, p.plan_y0, p.free_lo, p.free_hi, p.shift);
       shifts += buf;
     }
@@ -453,6 +534,8 @@ void NarrowPassageCritic::computePassages(
   }
 }
 
+// Rebuilds the whole array each time: DELETEALL first, then per passage a yellow lead-in strip, a
+// red strip along the narrow stretch and a label with its narrowest width at its middle.
 void NarrowPassageCritic::publishPassageMarkers(const std::string & frame)
 {
   visualization_msgs::msg::MarkerArray arr;
@@ -463,7 +546,7 @@ void NarrowPassageCritic::publishPassageMarkers(const std::string & frame)
   const auto stamp = clock_ ? clock_->now() : rclcpp::Clock().now();
   int id = 0;
   auto line = [&](const std::vector<float> & xs, const std::vector<float> & ys, float r, float g,
-      float b, float w, const char * ns) {
+    float b, float w, const char * ns) {
       if (xs.size() < 2) {return;}
       visualization_msgs::msg::Marker m;
       m.header.frame_id = frame;
@@ -513,6 +596,10 @@ void NarrowPassageCritic::publishPassageMarkers(const std::string & frame)
   marker_pub_->publish(arr);
 }
 
+// Takes this cycle's plan and recomputes the passages if the plan or the zone map changed (the
+// plan must be in the zone map's frame, else this mode is skipped). Then builds each passage's
+// target line in the costmap frame, picks the nearest one that the robot is close to and not yet
+// past, repairs it against walls and stores it in zone_.
 bool NarrowPassageCritic::findGlobalZone(const CriticData & data)
 {
   nav_msgs::msg::Path::ConstSharedPtr plan;
@@ -534,10 +621,10 @@ bool NarrowPassageCritic::findGlobalZone(const CriticData & data)
   }
   // Map -> costmap frame: the inverse of the local -> map transform this cycle.
   auto toLocal = [&](float mx, float my, float & lx, float & ly) {
-    const float dx = mx - zt_x_, dy = my - zt_y_;
-    lx = zt_c_ * dx + zt_s_ * dy;
-    ly = -zt_s_ * dx + zt_c_ * dy;
-  };
+      const float dx = mx - zt_x_, dy = my - zt_y_;
+      lx = zt_c_ * dx + zt_s_ * dy;
+      ly = -zt_s_ * dx + zt_c_ * dy;
+    };
   const float dyaw = std::atan2(zt_s_, zt_c_);
   const float rx = static_cast<float>(data.state.pose.pose.position.x);
   const float ry = static_cast<float>(data.state.pose.pose.position.y);
@@ -546,8 +633,8 @@ bool NarrowPassageCritic::findGlobalZone(const CriticData & data)
   // Each passage as a target line in the costmap frame: a lead-in over approach_distance (weight
   // 0 -> 1 by distance from the entry; straight on the entry axis for straight_lead_in, the plan's
   // own points beyond, see straight_lead_in), the global path through the narrow stretch (weight
-  // 1), straight on along the exit axis for exit_distance (weight 1), then one weight-0 point. The
-  // passage nearest the robot that the robot is not past.
+  // 1), straight on along the exit axis for exit_distance (weight 1), then one weight-0 point.
+  // The one used is the passage nearest the robot that the robot is not past.
   float best_d = std::numeric_limits<float>::max();
   std::vector<float> btx, bty, byaw, bramp;
   float bwidth = 0.0f;
@@ -642,6 +729,14 @@ bool NarrowPassageCritic::findGlobalZone(const CriticData & data)
   return true;
 }
 
+// Local-costmap mode, on MPPI's pruned path (costmap frame):
+// 1. A window from exit_distance behind the closest path point to lookahead_distance ahead.
+// 2. Per point: arc length, direction, free width (probe(): local costmap and zone map), narrow
+//    flag and target (moved by costmap_centering on narrow points).
+// 3. Narrow runs shorter than min_narrow_points are dropped.
+// 4. Weights and targets: 1 on narrow points, 1 on a straight exit, a 0 -> 1 ramp on a straight
+//    lead-in blended from the path.
+// 5. Target repair, then the weighted part plus one weight-0 point each side goes into zone_.
 bool NarrowPassageCritic::findZone(const CriticData & data)
 {
   zone_.clear();
@@ -709,13 +804,13 @@ bool NarrowPassageCritic::findZone(const CriticData & data)
 
   // Direction of a narrow run at its ends: the mean path direction over its first / last 0.2 m.
   auto runAxis = [&](int k, int dir) {
-    float cx = 0.0f, cy = 0.0f;
-    for (int j = k; j >= 0 && j < m && narrow[j] && std::fabs(s[j] - s[k]) <= 0.2f; j += dir) {
-      cx += std::cos(yaw[j]);
-      cy += std::sin(yaw[j]);
-    }
-    return std::atan2(cy, cx);
-  };
+      float cx = 0.0f, cy = 0.0f;
+      for (int j = k; j >= 0 && j < m && narrow[j] && std::fabs(s[j] - s[k]) <= 0.2f; j += dir) {
+        cx += std::cos(yaw[j]);
+        cy += std::sin(yaw[j]);
+      }
+      return std::atan2(cy, cx);
+    };
 
   // Weight and target per point. On a narrow stretch: weight 1, the path and its direction
   // (follow it closely). Up to exit_distance after one: weight 1, the stretch's centre line
@@ -779,6 +874,12 @@ bool NarrowPassageCritic::findZone(const CriticData & data)
   return true;
 }
 
+// Off near the goal. Otherwise the target line comes from global-plan mode, or from the local
+// costmap when that mode has nothing. For each trajectory, every trajectory_point_step-th point is
+// projected onto the line; the weight there (interpolated) scales the heading error (folded for
+// both travel directions; pi/2 beyond zone_radius) and the lateral offset, each less its
+// tolerance. The sum is averaged over the evaluated points, so the weight does not depend on the
+// horizon length.
 void NarrowPassageCritic::score(CriticData & data)
 {
   if (!enabled_ ||
@@ -801,7 +902,9 @@ void NarrowPassageCritic::score(CriticData & data)
   const int stride = std::max(1, trajectory_point_step_);
   const float half_pi = 0.5f * static_cast<float>(M_PI);
   int counted = 0;
-  for (int t = 0; t < steps; t += stride) {++counted;}
+  for (int t = 0; t < steps; t += stride) {
+    ++counted;
+  }
 
   for (int b = 0; b < batch; ++b) {
     float cost = 0.0f;

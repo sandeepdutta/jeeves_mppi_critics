@@ -1,9 +1,38 @@
-// Offline check of ApproachSpeedCritic on a critic_test snapshot (nav2_debug/critic_test): prints
-// the speed limit it builds along the snapshot's plan and local costmap (the goal is the plan's
-// last point) and the
-// cost of driving the plan at each constant speed, to compare with the other critics' costs.
+// Copyright (c) 2026 Sandeep Dutta
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Offline harness for ApproachSpeedCritic, without a running controller. It loads a snapshot of
+// a local costmap, robot pose and plan, runs the critic once and prints the speed limit it builds
+// along the plan (the goal is the plan's last point) and the cost of a set of rollouts along the
+// plan, to compare with the costs of the other critics.
 //
 //   speed_test SNAPSHOT.txt [param=value ...]     e.g. goal_decel=0.1 turn_max_angular=0.5
+//
+// Parameters are given without the critic's prefix; "true"/"false" are booleans, values with a
+// '.' doubles, anything else integers.
+//
+// Snapshot format (whitespace separated text):
+//   width height resolution origin_x origin_y   costmap size (cells), m/cell, origin (m)
+//   width * height cell values                  nav_msgs/OccupancyGrid data, row major
+//                                               (-1 unknown, 0..100; 100 becomes lethal)
+//   robot_x robot_y robot_yaw                   m, m, rad
+//   n, then n pairs x y                         the plan, m
+//
+// Environment variables:
+//   SPEED_TEST_FAN=1    score a fan of constant (vx, wz) rollouts from the robot's pose instead
+//   SPEED_TEST_V0       initial speed of the braking rollouts, m/s (default 0.28)
+//   GOAL_WEIGHT         weight of the GoalCritic approximation printed alongside (default 16)
 
 #include <algorithm>
 #include <cmath>
@@ -20,9 +49,13 @@
 
 namespace mppi::critics
 {
+// Exposes the protected CriticFunction members so the critic can be set up without a
+// controller server: the fields CriticFunction::on_configure() fills in, except costmap_ros_
+// (the critic only uses costmap_), and the critic always enabled.
 class ApproachSpeedCriticTest : public ApproachSpeedCritic
 {
 public:
+  // Configure the critic with a node, parameter handler and costmap, then initialize it.
   void setup(
     rclcpp_lifecycle::LifecycleNode::SharedPtr node, ParametersHandler * ph,
     nav2_costmap_2d::Costmap2D * costmap)
@@ -45,6 +78,7 @@ int main(int argc, char ** argv)
     std::fprintf(stderr, "speed_test SNAPSHOT.txt [param=value ...]\n");
     return 1;
   }
+  // Command-line param=value pairs become parameter overrides of the critic's namespace.
   std::vector<rclcpp::Parameter> overrides;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -76,7 +110,11 @@ int main(int argc, char ** argv)
   grid.info.origin.position.x = ox;
   grid.info.origin.position.y = oy;
   grid.data.resize(W * H);
-  for (auto & v : grid.data) {int c; f >> c; v = static_cast<int8_t>(c);}
+  for (auto & v : grid.data) {
+    int c;
+    f >> c;
+    v = static_cast<int8_t>(c);
+  }
   nav2_costmap_2d::Costmap2D costmap(grid);
   float rx, ry, ryaw;
   f >> rx >> ry >> ryaw;
@@ -84,13 +122,16 @@ int main(int argc, char ** argv)
   f >> n;
   mppi::models::Path path;
   path.reset(n);
-  for (int i = 0; i < n; ++i) {f >> path.x(i) >> path.y(i);}
+  for (int i = 0; i < n; ++i) {
+    f >> path.x(i) >> path.y(i);
+  }
 
   mppi::ParametersHandler ph(node);
   mppi::critics::ApproachSpeedCriticTest critic;
   critic.setup(node, &ph, &costmap);
 
-  // Rollouts along the plan from the robot's nearest point, one constant speed each.
+  // Distance along the plan from the point nearest the robot (as the critic computes it), and
+  // at(d, ...): the pose at distance d along the plan, interpolated, heading along the segment.
   std::vector<float> s(n, 0.0f);
   int k0 = 0;
   float best = 1e9f;
@@ -98,7 +139,9 @@ int main(int argc, char ** argv)
     const float d = std::hypot(path.x(i) - rx, path.y(i) - ry);
     if (d < best) {best = d; k0 = i;}
   }
-  for (int i = k0 + 1; i < n; ++i) {s[i] = s[i - 1] + std::hypot(path.x(i) - path.x(i - 1), path.y(i) - path.y(i - 1));}
+  for (int i = k0 + 1; i < n; ++i) {
+    s[i] = s[i - 1] + std::hypot(path.x(i) - path.x(i - 1), path.y(i) - path.y(i - 1));
+  }
   auto at = [&](float d, float & x, float & y, float & yaw) {
       int i = k0;
       while (i + 1 < n && s[i + 1] < d) {++i;}
@@ -111,12 +154,15 @@ int main(int argc, char ** argv)
     };
   // SPEED_TEST_FAN=1: a fan of constant (vx, wz) rollouts from the robot's pose and heading
   // instead, scored by this critic alone; prints, per vx, the cheapest wz and its cost.
+  // Rollouts are integrated with a unicycle model, 56 steps of 0.05 s.
   if (std::getenv("SPEED_TEST_FAN")) {
     const int T = 56;
     const float dt = 0.05f;
     std::vector<std::pair<float, float>> cmds;
     for (float v = -0.30f; v <= 0.301f; v += 0.05f) {
-      for (float w = -0.60f; w <= 0.601f; w += 0.05f) {cmds.emplace_back(v, w);}
+      for (float w = -0.60f; w <= 0.601f; w += 0.05f) {
+        cmds.emplace_back(v, w);
+      }
     }
     const unsigned int B = cmds.size();
     mppi::models::Trajectories traj;
@@ -147,7 +193,8 @@ int main(int argc, char ** argv)
     mppi::CriticData data{state, traj, path, goal, costs, model_dt, false, nullptr, nullptr,
       std::nullopt, std::nullopt};
     critic.score(data);
-    std::printf("robot (%.2f, %.2f, %.0f deg); per vx: cheapest wz, its cost; cost at wz 0\n", rx, ry,
+    std::printf(
+      "robot (%.2f, %.2f, %.0f deg); per vx: cheapest wz, its cost; cost at wz 0\n", rx, ry,
       ryaw * 180.0 / M_PI);
     for (float v = -0.30f; v <= 0.301f; v += 0.05f) {
       float bc = 1e9f, bw = 0.0f, c0 = 0.0f;
@@ -162,9 +209,10 @@ int main(int argc, char ** argv)
     return 0;
   }
 
-  // Rollouts from the robot's speed v0 (SPEED_TEST_V0, default 0.28 m/s): constant speed, or
-  // braking at a constant deceleration until stopped. They follow the plan and run on straight
-  // past its end, as an overshooting robot does.
+  // Rollouts along the plan, 56 steps of 0.05 s: constant speeds 0.05-0.30 m/s, and braking
+  // from the robot's speed v0 (SPEED_TEST_V0, default 0.28 m/s) at a constant deceleration
+  // until stopped. They follow the plan and run on straight past its end, as an overshooting
+  // robot does.
   const int T = 56;
   const float dt = 0.05f;
   const char * v0env = std::getenv("SPEED_TEST_V0");
@@ -175,7 +223,9 @@ int main(int argc, char ** argv)
   }
   for (float a : {0.05f, 0.1f, 0.2f, 0.3f, 0.5f}) {
     std::vector<float> vs(T);
-    for (int t = 0; t < T; ++t) {vs[t] = std::max(0.0f, v0 - a * dt * t);}
+    for (int t = 0; t < T; ++t) {
+      vs[t] = std::max(0.0f, v0 - a * dt * t);
+    }
     profiles.emplace_back("brake " + std::to_string(a).substr(0, 4), vs);
   }
   const unsigned int B = profiles.size();
@@ -228,8 +278,10 @@ int main(int argc, char ** argv)
       }
     }
   }
-  // GoalCritic as configured (weight GOAL_WEIGHT, default 16, inside 0.9 m): mean distance of
-  // the trajectory's points to the goal.
+  // An approximation of GoalCritic for comparison (weight GOAL_WEIGHT, default 16, power 1,
+  // active within 0.9 m of the goal): weight times the mean distance of the trajectory's points
+  // to the goal. Printed per rollout with this critic's cost, their sum and how far past the
+  // goal the rollout ends.
   const char * gwenv = std::getenv("GOAL_WEIGHT");
   const float gw = gwenv ? std::stof(gwenv) : 16.0f;
   const bool goal_on = std::hypot(path.x(n - 1) - rx, path.y(n - 1) - ry) <= 0.9f;
@@ -237,10 +289,14 @@ int main(int argc, char ** argv)
     goal_on ? "" : " (off: > 0.9 m)");
   for (unsigned int b = 0; b < B; ++b) {
     float g = 0.0f;
-    for (int t = 0; t < T; ++t) {g += std::hypot(traj.x(b, t) - path.x(n - 1), traj.y(b, t) - path.y(n - 1));}
+    for (int t = 0; t < T; ++t) {
+      g += std::hypot(traj.x(b, t) - path.x(n - 1), traj.y(b, t) - path.y(n - 1));
+    }
     g = goal_on ? gw * g / T : 0.0f;
     float d = 0.0f;
-    for (int t = 0; t < T; ++t) {d += profiles[b].second[t] * dt;}
+    for (int t = 0; t < T; ++t) {
+      d += profiles[b].second[t] * dt;
+    }
     std::printf("  %-10s %6.2f + %6.2f = %6.2f   %+.2f m\n", profiles[b].first.c_str(), costs(b), g,
       costs(b) + g, d - s[n - 1]);
   }

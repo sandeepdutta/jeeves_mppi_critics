@@ -44,27 +44,26 @@ endif()
 target_link_libraries(jeeves_mppi_critics xtensor xtensor::optimize xtensor::use_xsimd)
 ament_target_dependencies(jeeves_mppi_critics ${dependencies_pkgs})
 
-# Offline check on bag snapshots (nav2_debug/critic_test); not installed.
-find_package(rclcpp_lifecycle REQUIRED)
-add_executable(critic_test test/critic_test.cpp)
-target_link_libraries(critic_test jeeves_mppi_critics)
-ament_target_dependencies(critic_test rclcpp_lifecycle)
-add_executable(heading_test test/heading_test.cpp)
-target_link_libraries(heading_test jeeves_mppi_critics)
-ament_target_dependencies(heading_test rclcpp_lifecycle)
-add_executable(damping_test test/damping_test.cpp)
-target_link_libraries(damping_test jeeves_mppi_critics)
-ament_target_dependencies(damping_test rclcpp_lifecycle)
-add_executable(speed_test test/speed_test.cpp)
-target_link_libraries(speed_test jeeves_mppi_critics)
-ament_target_dependencies(speed_test rclcpp_lifecycle)
-
 install(TARGETS jeeves_mppi_critics
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION bin
 )
 install(DIRECTORY include/ DESTINATION include/)
+
+if(BUILD_TESTING)
+  find_package(ament_lint_auto REQUIRED)
+  ament_lint_auto_find_test_dependencies()
+
+  # Offline harnesses (not installed): score a fan of constant-velocity rollouts with one critic on a
+  # snapshot of the local costmap, plan and robot pose, or on synthetic cases. See docs/.
+  find_package(rclcpp_lifecycle REQUIRED)
+  foreach(harness critic_test heading_test damping_test speed_test)
+    add_executable(${harness} test/${harness}.cpp)
+    target_link_libraries(${harness} jeeves_mppi_critics)
+    ament_target_dependencies(${harness} rclcpp_lifecycle)
+  endforeach()
+endif()
 
 pluginlib_export_plugin_description_file(nav2_mppi_controller critics.xml)
 ament_export_libraries(jeeves_mppi_critics)

@@ -7,7 +7,7 @@
       <description>Heading along the path in either direction of travel, so turns start as the path bends</description>
     </class>
     <class type="mppi::critics::ApproachSpeedCritic" base_class_type="mppi::critics::CriticFunction">
-      <description>Slows down ahead of the goal and of sharp turns in the path</description>
+      <description>Penalizes speed above a limit built along the path: slows down ahead of the goal, sharp turns and narrow passages, and while the heading is far off the path ahead</description>
     </class>
     <class type="mppi::critics::HeadingDampingCritic" base_class_type="mppi::critics::CriticFunction">
       <description>Damps the heading swing from the turn delay: charges turning further away from the path direction the robot will have once the commanded turn has happened</description>

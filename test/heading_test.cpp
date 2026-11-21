@@ -1,8 +1,30 @@
-// Offline check of PathHeadingCritic on a critic_test snapshot (nav2_debug/critic_test): rolls out
-// the same fan of constant (vx, wz) trajectories, scores them with PathHeadingCritic alone and
-// prints, for each speed, the turn rate it likes best, plus the best collision-free rollouts.
+// Copyright (c) 2026 Sandeep Dutta
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// Offline check of PathHeadingCritic on a costmap / path snapshot: rolls out a fan of constant
+// (vx, wz) unicycle trajectories from the snapshot's robot pose, scores them with
+// PathHeadingCritic alone and prints, for each forward / reverse speed, the turn rate the critic
+// likes best (marked when that rollout collides) next to the cost of driving straight on.
 //
 //   heading_test SNAPSHOT.txt [param=value ...]     e.g. cost_weight=5.0 heading_tolerance=0.1
+//
+// Parameters are given without the "FollowPath.PathHeadingCritic." prefix; a value containing a
+// '.' is read as a double, anything else as an integer.
+//
+// Snapshot format (whitespace separated): W H resolution origin_x origin_y, then W*H occupancy
+// values (row-major, -1..100), then the robot pose x y yaw, then the number of path points N and
+// N lines of x y. All in the map frame (m, rad). Anything after the path is ignored.
 
 #include <algorithm>
 #include <cmath>
@@ -19,9 +41,19 @@
 
 namespace mppi::critics
 {
+/**
+ * @class mppi::critics::PathHeadingCriticTest
+ * @brief PathHeadingCritic with a setup() that replaces CriticFunction::on_configure(), so the
+ * critic can run without a costmap and controller server
+ */
 class PathHeadingCriticTest : public PathHeadingCritic
 {
 public:
+  /**
+   * @brief Set the members on_configure() would set, then initialize the critic
+   * @param[in] node Node the parameters are read from
+   * @param[in] ph Parameters handler of that node
+   */
   void setup(rclcpp_lifecycle::LifecycleNode::SharedPtr node, ParametersHandler * ph)
   {
     parent_ = node;
@@ -41,6 +73,7 @@ int main(int argc, char ** argv)
     std::fprintf(stderr, "heading_test SNAPSHOT.txt [param=value ...]\n");
     return 1;
   }
+  // param=value arguments become node parameter overrides under the critic's namespace.
   std::vector<rclcpp::Parameter> overrides;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
@@ -58,6 +91,7 @@ int main(int argc, char ** argv)
   opts.parameter_overrides(overrides);
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("heading_test", opts);
 
+  // Snapshot: costmap, robot pose and path (format in the file header).
   std::ifstream f(argv[1]);
   unsigned int W, H;
   double res, ox, oy;
@@ -69,7 +103,9 @@ int main(int argc, char ** argv)
   grid.info.origin.position.x = ox;
   grid.info.origin.position.y = oy;
   grid.data.resize(W * H);
-  for (auto & v : grid.data) {int c; f >> c; v = static_cast<int8_t>(c);}
+  for (auto & v : grid.data) {
+    int c; f >> c; v = static_cast<int8_t>(c);
+  }
   nav2_costmap_2d::Costmap2D costmap(grid);
   float rx, ry, ryaw;
   f >> rx >> ry >> ryaw;
@@ -77,22 +113,30 @@ int main(int argc, char ** argv)
   f >> n;
   mppi::models::Path path;
   path.reset(n);
-  for (int i = 0; i < n; ++i) {f >> path.x(i) >> path.y(i);}
+  for (int i = 0; i < n; ++i) {
+    f >> path.x(i) >> path.y(i);
+  }
 
   mppi::ParametersHandler ph(node);
   mppi::critics::PathHeadingCriticTest critic;
   critic.setup(node, &ph);
 
+  // Rollouts: T steps of dt (2.8 s horizon), constant commands vx -0.3..0.3 m/s in 0.05 steps
+  // and wz -0.9..0.9 rad/s in 0.15 steps.
   const int T = 56;
   const float dt = 0.05f;
   std::vector<std::pair<float, float>> cmds;
   for (float vx = -0.30f; vx <= 0.301f; vx += 0.05f) {
-    for (float wz = -0.90f; wz <= 0.901f; wz += 0.15f) {cmds.emplace_back(vx, wz);}
+    for (float wz = -0.90f; wz <= 0.901f; wz += 0.15f) {
+      cmds.emplace_back(vx, wz);
+    }
   }
   const unsigned int B = cmds.size();
   mppi::models::Trajectories traj;
   traj.reset(B, T);
   std::vector<bool> hits(B, false);
+  // Rectangular footprint in the robot frame, m: x from fx0 (rear) to fx1 (front), y +-fy.
+  // Every 4th pose is checked for a lethal cell under the footprint (2.5 cm sampling).
   const float fx0 = -0.36f, fx1 = 0.16f, fy = 0.19f;
   for (unsigned int b = 0; b < B; ++b) {
     float x = rx, y = ry, th = ryaw;
@@ -119,6 +163,7 @@ int main(int argc, char ** argv)
       }
     }
   }
+  // Only the robot pose and the goal (last path point) are used by the critic.
   mppi::models::State state;
   state.reset(B, T);
   state.pose.pose.position.x = rx;
@@ -134,6 +179,7 @@ int main(int argc, char ** argv)
     std::nullopt, std::nullopt};
   critic.score(data);
 
+  // For each speed: the turn rate with the lowest critic cost, and the cost of wz 0.
   std::printf("robot (%.2f, %.2f, %.0f deg)\n", rx, ry, ryaw * 180.0 / M_PI);
   std::printf("best turn rate per speed (critic alone; * = collides):\n");
   for (float vx = -0.30f; vx <= 0.301f; vx += 0.05f) {

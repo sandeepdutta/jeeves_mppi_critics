@@ -1,16 +1,31 @@
-#include "jeeves_mppi_critics/approach_speed_critic.hpp"
+// Copyright (c) 2026 Sandeep Dutta
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-#include "nav2_costmap_2d/cost_values.hpp"
+#include "jeeves_mppi_critics/approach_speed_critic.hpp"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+
+#include "nav2_costmap_2d/cost_values.hpp"
 
 namespace mppi::critics
 {
 
 namespace
 {
+// Signed difference a - b of two angles, wrapped to [-pi, pi), rad.
 float angleDiff(float a, float b)
 {
   float d = std::fmod(a - b + static_cast<float>(M_PI), 2.0f * static_cast<float>(M_PI));
@@ -19,19 +34,31 @@ float angleDiff(float a, float b)
 }
 }  // namespace
 
+// Reads the parameters. Speeds are m/s, decelerations m/s^2, distances m, angles rad and
+// angular velocities rad/s. The defaults suit a small indoor differential-drive robot cruising
+// at about 0.3 m/s; scale them to the robot's speed and size.
 void ApproachSpeedCritic::initialize()
 {
   auto getParam = parameters_handler_->getParamGetter(name_);
+  // The cost is a mean speed excess in m/s (cost_power 1), so the weight is high: it has to
+  // outweigh the progress-rewarding critics (GoalCritic, PathFollowCritic), which favour
+  // keeping speed.
   getParam(power_, "cost_power", 1);
   getParam(weight_, "cost_weight", 100.0f);
-  // Goal: braking curve to goal_min_speed at the goal, when the path MPPI follows ends there
-  // (within goal_path_tolerance; MPPI prunes the path to prune_distance ahead).
+  // Goal: braking curve to goal_min_speed at the goal, applied only when the path MPPI follows
+  // ends at the goal (within goal_path_tolerance). MPPI prunes the path to prune_distance
+  // ahead, so far from the goal the pruned path ends elsewhere and this term is off.
+  // goal_decel 0.1 m/s^2 starts braking from 0.3 m/s about 0.45 m before the goal; a gentle
+  // deceleration keeps MPPI's noisy rollouts able to follow the curve. goal_min_speed is above
+  // zero so the robot still creeps onto the goal; the goal critics do the final convergence.
   getParam(goal_enabled_, "goal_enabled", true);
   getParam(goal_decel_, "goal_decel", 0.1f);              // m/s^2
   getParam(goal_min_speed_, "goal_min_speed", 0.05f);     // m/s
   getParam(goal_path_tolerance_, "goal_path_tolerance", 0.1f);  // m
   // Turns: the path's direction change over turn_window ahead of each point; above
   // turn_threshold the speed is limited to turn_max_angular * window / angle.
+  // The 0.35 rad (20 deg) threshold ignores the small direction noise of grid paths;
+  // turn_min_speed keeps the robot moving through sharp turns (above a typical drive deadband).
   getParam(turn_enabled_, "turn_enabled", true);
   getParam(turn_window_, "turn_window", 0.4f);            // m
   getParam(turn_threshold_, "turn_threshold", 0.35f);     // rad
@@ -40,27 +67,35 @@ void ApproachSpeedCritic::initialize()
   getParam(turn_decel_, "turn_decel", 0.15f);             // m/s^2
   // Narrow passages: where the local costmap's lethal-to-lethal width across the path is below
   // narrow_width (both walls within narrow_probe), speed narrow_speed, with a braking curve
-  // (narrow_decel) before it.
+  // (narrow_decel) before it. Off by default: it probes the costmap at every path point, and
+  // narrow_width depends on the robot's width: the passage width below which MPPI's rollouts
+  // need a lower speed to stay collision free.
   getParam(narrow_enabled_, "narrow_enabled", false);
   getParam(narrow_width_, "narrow_width", 0.75f);         // m
   getParam(narrow_probe_, "narrow_probe", 0.6f);          // m each side
   getParam(narrow_speed_, "narrow_speed", 0.12f);         // m/s
   getParam(narrow_decel_, "narrow_decel", 0.1f);          // m/s^2
   // The narrow stretch is extended by this much path either side, so the speed holds while any
-  // part of the robot is in it: the longer overhang (rear 0.36 m), the robot drives both ways.
+  // part of the robot is in it: set it to the longer overhang of the footprint from the robot's
+  // origin (e.g. a 0.36 m rear overhang), since a bidirectional robot can lead with either end.
   getParam(narrow_margin_, "narrow_margin", 0.36f);       // m
   // Heading gap: where a trajectory point's heading (either direction of travel) differs from the
   // path's direction heading_lookahead further along by more than heading_threshold, speed such
   // that heading_max_angular closes the gap over the lookahead (v = w * lookahead / gap).
+  // heading_max_angular is lower than turn_max_angular: a robot far off the path should mostly
+  // turn before it moves on.
   getParam(heading_enabled_, "heading_enabled", true);
   getParam(heading_lookahead_, "heading_lookahead", 0.5f);       // m
   getParam(heading_threshold_, "heading_threshold", 0.35f);      // rad
   getParam(heading_max_angular_, "heading_max_angular", 0.25f);  // rad/s
   getParam(heading_min_speed_, "heading_min_speed", 0.06f);      // m/s
-  // The path's direction at a point is taken over this much path either side of it, m: Smac's 2D
-  // path steps between grid directions point to point.
+  // The path's direction at a point is taken over this much path either side of it, m: paths from
+  // grid planners (e.g. Smac 2D, NavFn) step between the 8 grid directions point to point, so the
+  // direction between neighbouring points is too noisy for turn detection.
   getParam(tangent_window_, "tangent_window", 0.15f);
-  getParam(speed_tolerance_, "speed_tolerance", 0.02f);   // m/s over the limit that costs nothing
+  // Speed over the limit that costs nothing, m/s: ignores the sampling noise of the rollouts.
+  getParam(speed_tolerance_, "speed_tolerance", 0.02f);
+  // Every n-th trajectory point is evaluated, to save compute (as PathAlignCritic).
   getParam(trajectory_point_step_, "trajectory_point_step", 2);
   RCLCPP_INFO(
     logger_, "ApproachSpeedCritic: weight %.1f, power %u; goal %s (decel %.2f, min %.2f m/s); "
@@ -73,6 +108,8 @@ void ApproachSpeedCritic::initialize()
     heading_threshold_, heading_lookahead_, heading_max_angular_, heading_min_speed_);
 }
 
+// Steps cell by cell (from half a cell out) along (dx, dy) up to narrow_probe and returns the
+// distance of the first LETHAL_OBSTACLE cell. Leaving the costmap counts as no obstacle.
 float ApproachSpeedCritic::probeLethal(float x, float y, float dx, float dy) const
 {
   const float res = static_cast<float>(costmap_->getResolution());
@@ -88,6 +125,16 @@ float ApproachSpeedCritic::probeLethal(float x, float y, float dx, float dy) con
   return -1.0f;
 }
 
+// 1. Find the path point nearest the robot (start_), the distance along the path from it and
+//    the path's direction at each point (over tangent_window either side).
+// 2. Build the speed limit profile limit_ along the path, the minimum of the enabled terms:
+//    turns and narrow passages (each a raw per-point limit, then a braking curve back from it)
+//    and the goal braking curve.
+// 3. For the heading gap, find the path point heading_lookahead further along each point.
+// 4. For each trajectory, walk its points (every trajectory_point_step), match each to the path
+//    point at the same distance travelled along the path, lower the limit by the heading gap
+//    term and add the speed excess |vx| - limit - speed_tolerance, raised to cost_power.
+//    The trajectory's cost is weight times the mean over the evaluated points.
 void ApproachSpeedCritic::score(CriticData & data)
 {
   limit_.clear();
@@ -102,6 +149,7 @@ void ApproachSpeedCritic::score(CriticData & data)
   }
 
   // Distance along the path from the point nearest the robot, and the path's direction.
+  // The nearest point is searched over the whole (pruned) path.
   const float rx = static_cast<float>(data.state.pose.pose.position.x);
   const float ry = static_cast<float>(data.state.pose.pose.position.y);
   start_ = 0;
@@ -116,6 +164,8 @@ void ApproachSpeedCritic::score(CriticData & data)
   }
   path_dir_.assign(n, 0.0f);
   for (int i = start_; i < n; ++i) {
+    // Widen [j0, j1] to every neighbouring point within tangent_window of point i, and take
+    // the direction from the first to the last; at least one segment.
     int j0 = i, j1 = i;
     while (j0 > 0 && std::hypot(px(j0 - 1) - px(i), py(j0 - 1) - py(i)) <= tangent_window_) {--j0;}
     while (j1 < n - 1 && std::hypot(px(j1 + 1) - px(i), py(j1 + 1) - py(i)) <= tangent_window_) {
@@ -126,27 +176,37 @@ void ApproachSpeedCritic::score(CriticData & data)
   }
 
   // Speed limit along the path: turns, then braking curves back from them and from the goal.
-  constexpr float kNone = 1.0e3f;
+  constexpr float kNone = 1.0e3f;  // No limit, m/s
   limit_.assign(n, kNone);
   // A braking curve back from each limited point: v(s) = sqrt(v_k^2 + 2 * decel * (s_k - s)).
+  // One backward pass applies it from every point at once (each point is limited by the curve
+  // from the next one), then the term is merged into limit_ by the minimum.
   auto brake = [&](std::vector<float> & v, float decel) {
       for (int k = n - 2; k >= start_; --k) {
         const float ds = path_s_[k + 1] - path_s_[k];
         v[k] = std::min(v[k], std::sqrt(v[k + 1] * v[k + 1] + 2.0f * decel * ds));
       }
-      for (int k = start_; k < n; ++k) {limit_[k] = std::min(limit_[k], v[k]);}
+      for (int k = start_; k < n; ++k) {
+        limit_[k] = std::min(limit_[k], v[k]);
+      }
     };
   if (turn_enabled_) {
     raw_.assign(n, kNone);
+    // j: the first point at least turn_window along the path from k (or the path's end); it
+    // only moves forward, so the scan is linear.
     int j = start_;
     for (int k = start_; k < n; ++k) {
       j = std::max(j, k);
       while (j + 1 < n && path_s_[j] - path_s_[k] < turn_window_) {++j;}
+      // The net direction change over the window; turning at turn_max_angular over
+      // turn_window of path at speed v takes window / v s, hence v = w * window / angle.
       const float angle = std::fabs(angleDiff(path_dir_[j], path_dir_[k]));
       if (angle > turn_threshold_) {
         const float v = std::max(turn_min_speed_, turn_max_angular_ * turn_window_ / angle);
         // The whole window: the turn is limited from where it starts until it has been made.
-        for (int m = k; m <= j; ++m) {raw_[m] = std::min(raw_[m], v);}
+        for (int m = k; m <= j; ++m) {
+          raw_[m] = std::min(raw_[m], v);
+        }
       }
     }
     brake(raw_, turn_decel_);
@@ -158,6 +218,7 @@ void ApproachSpeedCritic::score(CriticData & data)
       const float lx = -std::sin(path_dir_[k]), ly = std::cos(path_dir_[k]);
       const float left = probeLethal(px(k), py(k), lx, ly);
       const float right = probeLethal(px(k), py(k), -lx, -ly);
+      // Narrow only with a wall found on both sides.
       if (left > 0.0f && right > 0.0f && left + right < narrow_width_) {
         // Hold the speed narrow_margin of path either side of this point.
         for (int m = k; m >= start_ && path_s_[k] - path_s_[m] <= narrow_margin_; --m) {
@@ -173,6 +234,7 @@ void ApproachSpeedCritic::score(CriticData & data)
   if (goal_enabled_) {
     const float gx = static_cast<float>(data.goal.position.x);
     const float gy = static_cast<float>(data.goal.position.y);
+    // Only when the path ends at the goal; s is the path distance left to the goal.
     if (std::hypot(px(n - 1) - gx, py(n - 1) - gy) <= goal_path_tolerance_) {
       const float v2 = goal_min_speed_ * goal_min_speed_;
       for (int k = start_; k < n; ++k) {
@@ -181,8 +243,11 @@ void ApproachSpeedCritic::score(CriticData & data)
       }
     }
   }
+  // Nothing to score when no path term limits the speed and the heading term is off.
   bool any = heading_enabled_;
-  for (int k = start_; k < n && !any; ++k) {any = limit_[k] < kNone;}
+  for (int k = start_; k < n && !any; ++k) {
+    any = limit_[k] < kNone;
+  }
   if (!any) {
     return;
   }
@@ -206,12 +271,17 @@ void ApproachSpeedCritic::score(CriticData & data)
   const int batch = static_cast<int>(tx.shape(0));
   const int steps = static_cast<int>(tx.shape(1));
   const int stride = std::max(1, trajectory_point_step_);
+  // Number of evaluated points per trajectory, for the mean.
   int counted = 0;
-  for (int t = stride; t < steps; t += stride) {++counted;}
+  for (int t = stride; t < steps; t += stride) {
+    ++counted;
+  }
   if (counted == 0) {
     return;
   }
   for (int b = 0; b < batch; ++b) {
+    // s: distance travelled along the trajectory from its first point, matched to the path
+    // distance from start_; k: the path point at that distance (monotonic).
     float cost = 0.0f, s = 0.0f;
     float x0 = tx(b, 0), y0 = ty(b, 0);
     int k = start_;
@@ -231,6 +301,7 @@ void ApproachSpeedCritic::score(CriticData & data)
             lim, std::max(heading_min_speed_, heading_max_angular_ * heading_lookahead_ / gap));
         }
       }
+      // Speed excess over the limit; either direction of travel counts.
       const float e = std::fabs(vx(b, t)) - lim - speed_tolerance_;
       if (e > 0.0f) {
         cost += power_ == 1 ? e : std::pow(e, static_cast<float>(power_));

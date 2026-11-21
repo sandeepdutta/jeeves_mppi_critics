@@ -1,0 +1,415 @@
+# Narrow Passage Critic
+
+`mppi::critics::NarrowPassageCritic` is a critic for the Nav2 MPPI controller
+(`nav2_mppi_controller`). It keeps the robot on a target line through narrow passages (doorways,
+gaps between furniture, tight corridors) and its heading along that line, from before the passage
+until the robot's body has left it. Away from narrow passages it adds no cost.
+
+## The problem
+
+The stock critics drive a narrow passage like open floor:
+
+- `PathAngleCritic` tolerates a sizeable heading error before it starts to count,
+- `PathAlignCritic` and `PathFollowCritic` pull towards the path with the same weight everywhere,
+- `CostCritic` only reacts once the footprint is already close to an obstacle.
+
+That is fine for a round robot that rotates about its centre. A differential-drive robot whose
+footprint reaches far from its rotation centre (for example a long rear overhang behind
+`base_link`) cannot correct its heading once it is inside a tight gap: every rotation swings the
+overhang into a wall. Such a robot has to
+
+1. arrive at the passage already lined up with it,
+2. stay on the line through it, and
+3. keep the heading until the part of the body behind `base_link` is clear as well.
+
+A further problem is the planner's path itself. A path planned for a robot that turns in place
+often bends right at the entry of a passage, and a path that keeps to the middle of the wider
+space before a passage is not on the passage's own centre line. A robot that follows such a path
+arrives crooked or off centre, and then either stalls in front of a jamb or has to back out.
+
+## When to use it, and when not
+
+Use it when:
+
+- the robot is rectangular or otherwise elongated, with `base_link` away from the footprint's
+  centre, and has to pass gaps only a little wider than itself;
+- the robot stalls, oscillates or backs out at doorways with the stock critics, even though the
+  global path through the doorway is collision free;
+- (global-plan mode) a map in a fixed frame is available that shows both sides of the passages,
+  for example the static map or a persistent mapping layer.
+
+It is of little use when:
+
+- the robot is round with `base_link` at its centre: it can turn in place inside the passage, and
+  `CostCritic` plus the path critics are enough;
+- the passages are much wider than the robot (raise `narrow_width` and the critic is active
+  almost everywhere, which only stiffens path following);
+- the controller must be free to leave the path through a passage to avoid dynamic obstacles:
+  inside a passage this critic deliberately dominates the path critics.
+
+The heading term accepts either direction of travel, so the critic works for robots that drive
+both ways. It does not prefer one direction; combine it with `PreferForwardCritic` if that is
+wanted.
+
+## How it works
+
+Each cycle the critic builds a **target line**: a polyline of points, each with a position, a
+target heading and a weight (`ramp`, 0 to 1). Every evaluated trajectory point is projected onto
+that line and pays for its heading error and its lateral offset, scaled by the weight at its
+projection. The line consists of
+
+- a **lead-in** over `approach_distance` before the passage, with the weight ramping from 0 to 1,
+  laid straight on the passage's entry axis so that the robot lines up while it still has room to
+  turn;
+- the **passage** itself (the narrow stretch of the path), weight 1;
+- an **exit** laid straight on the passage's exit axis for `exit_distance`, weight 1, so that the
+  rear of the robot leaves the passage straight; then one point of weight 0.
+
+A stretch of path is *narrow* where its free width, measured from lethal cell to lethal cell
+perpendicular to the path, is below `narrow_width`, for at least `min_narrow_points` consecutive
+path points. Only lethal cells count as walls (not inflation and not unknown space), so the width
+does not depend on the inflation settings.
+
+The target line comes from one of two sources.
+
+### Global-plan mode (zone map + global plan)
+
+Enabled when both `zone_map_topic` and `global_plan_topic` are set. The *zone map* is a
+`nav_msgs/OccupancyGrid` in a fixed frame; the global plan (`nav_msgs/Path`, e.g. the planner
+server's `plan` topic) must be in the same frame. The local costmap only holds what the sensors
+see now, so a jamb out of the cameras' view (a crooked approach) is missing from it and a
+passage is detected only when the robot is almost in it. The zone map keeps both sides of the
+passage, so the passage is known well before the robot gets there.
+
+Passages are found **once per plan** (and again when a new zone map arrives), in the zone map only:
+
+1. For each plan point: the direction from its neighbours (plan orientations are not used) and
+   the free distance to the left and to the right, up to `max_probe`, in the zone map. A cell is a
+   wall from occupancy `zone_map_lethal` up.
+2. Width = left + right. A point is narrow where the width is below `narrow_width`; a point with
+   no wall within `max_probe` on one side is never narrow.
+3. Each run of at least `min_narrow_points` narrow points becomes a passage: its points, its
+   narrowest width, and its entry and exit axes (the mean direction over its first and last 0.2 m).
+4. With `passage_centering` > 0, the stretch moves towards the middle of the corridor that is free
+   along the **whole** stretch at once (the free intervals across it, intersected), measured
+   across the stretch's mean axis. At 1 the stretch becomes a straight line along that axis
+   through the middle. Per-point middles would follow every cell step of the map's walls.
+5. The plan before the entry, up to `approach_distance` along it, is kept with a smoothed
+   direction (over +-0.15 m) for the lead-in.
+
+```mermaid
+flowchart TD
+  A["New global plan or new zone map"] --> B{"Plan in the zone map frame?"}
+  B -->|no| X["Global-plan mode skipped this cycle"]
+  B -->|yes| C["Each plan point: direction from its neighbours"]
+  C --> D["Probe the zone map left and right, up to max_probe"]
+  D --> E["Width = left + right, one side without a wall means not narrow"]
+  E --> F{"Width below narrow_width?"}
+  F -->|yes| G["Mark the point narrow"]
+  F -->|no| H["Not narrow"]
+  G --> I["Group consecutive narrow points into runs"]
+  H --> I
+  I --> J{"Run has at least min_narrow_points points?"}
+  J -->|no| K["Discard the run"]
+  J -->|yes| L["Passage: points, narrowest width, entry and exit axes"]
+  L --> M{"passage_centering above 0?"}
+  M -->|yes| N["Shift the stretch towards the middle of its common free corridor"]
+  M -->|no| O["Keep the plan's points"]
+  N --> P["Store the plan before the entry, up to approach_distance, for the lead-in"]
+  O --> P
+  P --> Q["Publish markers if enabled, log the passages of a new plan"]
+```
+
+**Every cycle**, each passage is turned into a target line in the local costmap's frame:
+
+- **Lead-in.** If `straight_lead_in` >= `approach_distance` (the default), the whole lead-in is a
+  straight line on the entry axis. Otherwise it is straight for the last `straight_lead_in` before
+  the entry and blends over `lead_in_blend` into the plan's own points further out: with $s$ the
+  distance along the plan to the entry,
+  $b = \mathrm{clamp}\left(1 - \frac{s - s_\mathrm{straight}}{s_\mathrm{blend}}, 0, 1\right)$,
+  the point is $p = b\,p_\mathrm{straight} + (1 - b)\,p_\mathrm{plan}$ and the target yaw moves
+  from the plan's direction to the entry axis by the same $b$. The weight is $1 - s / s_\mathrm{approach}$
+  ($s_\mathrm{straight}$ = `straight_lead_in`, $s_\mathrm{blend}$ = `lead_in_blend`,
+  $s_\mathrm{approach}$ = `approach_distance`).
+- Optionally (`lead_in_line_yaw`), the lead-in's target yaw is replaced by the line's own
+  direction over +-0.15 m (see [Tuning notes](#tuning-notes)).
+- **Passage** points at weight 1, **exit** points straight on the exit axis at weight 1 up to
+  `exit_distance`, then one point at weight 0.
+
+![Target line in global-plan mode. Top, with the defaults: the whole lead-in lies straight on the
+passage's entry axis, off the plan where the plan bends before the entry. Bottom, with
+straight_lead_in shorter than approach_distance: the lead-in is straight for straight_lead_in,
+blends into the plan's points over lead_in_blend, and follows the plan beyond. The line's colour
+is its weight, ramping from 0 at the far end of the lead-in to 1 at the entry, 1 through the
+passage and the exit, and 0 at the last point; the arrows are the target
+headings.](images/narrow_passage_target_line.svg)
+
+*The target line in global-plan mode, computed with the critic's own formulas
+([images/make_target_line_figure.py](images/make_target_line_figure.py)). Top: the defaults,
+where the whole lead-in lies straight on the entry axis. Bottom: a shorter `straight_lead_in`,
+where the lead-in blends from the plan's points onto the entry axis. Colour is the weight; arrows
+are the target headings.*
+
+The critic uses the passage whose line is nearest to the robot, provided the robot is within
+`global_activation_distance` of it and not past its end. The target repair (below) runs on that
+line, and the result is scored. If no passage applies, the critic falls back to local-costmap mode.
+
+### Local-costmap mode (fallback)
+
+Used when global-plan mode is not configured, when there is no zone map or no transform to it,
+when the plan is in another frame, or when no passage of the plan is near. It works on MPPI's
+pruned path in the local costmap's frame, every cycle:
+
+1. A window of the path from `exit_distance` (+ 0.1 m) behind the point closest to the robot (the
+   robot may already be inside a passage) to `lookahead_distance` ahead of it.
+2. For each point: arc length, direction, free width (the nearer wall of the local costmap and, if
+   available, the zone map), narrow flag, and the target point; on narrow points the target moves
+   by `costmap_centering` towards the centre of the gap the local costmap sees.
+3. Narrow runs shorter than `min_narrow_points` are dropped (one noisy cell is not a passage).
+4. Weights and targets: 1 on narrow points; 1 for `exit_distance` after a run, on the run's exit
+   axis carried straight on; over `approach_distance` before a run, a weight $r$ ramping from 0
+   to 1, with the target moving from the path onto the run's entry axis carried straight back
+   (blended by $r$) and the target yaw along the entry axis.
+5. Target repair, then the weighted part of the window plus one weight-0 point at either end
+   becomes the target line.
+
+### Target repair (both modes)
+
+Localization corrections can move the global path against the real passage by several
+centimetres; following the plan's offset line into a jamb can stall the robot. So wherever the
+robot on the target line would come closer than `half_width + repair_margin` to a lethal cell
+(checked over `sweep_length` ahead of and behind the point, because the body reaches that far
+along the line), the line there moves away from that wall, as far as the other side allows. With
+both sides too close it moves to the middle if the robot fits at all, otherwise it is left as it
+is (then the passage is too narrow for the robot, and collision avoidance is `CostCritic`'s job).
+The repair covers the whole weighted line, lead-in and exit included: a wall corner beside the
+lead-in has no wall opposite, so the narrow test alone never sees it.
+
+### Per-cycle scoring
+
+```mermaid
+flowchart TD
+  S["score called"] --> A{"Enabled and farther from the goal than threshold_to_consider?"}
+  A -->|no| Z["No cost added"]
+  A -->|yes| B["Take this cycle's zone map, look up the costmap frame to map transform"]
+  B --> C{"Global-plan mode: a passage near the robot and not passed?"}
+  C -->|yes| D["Target line: lead-in, passage and exit with ramped weights"]
+  C -->|no| E{"Local-costmap mode: narrow stretch within lookahead_distance?"}
+  E -->|no| Z
+  E -->|yes| F["Target line from the pruned path and local costmap widths"]
+  D --> G["Repair target points too close to a wall"]
+  F --> G
+  G --> H["Each trajectory, every trajectory_point_step-th point"]
+  H --> I["Project onto the target line: weight, lateral offset, target heading"]
+  I --> J{"Weight above 0?"}
+  J -->|no| K["Point not counted"]
+  J -->|yes| L["Heading error folded for both directions, pi/2 beyond zone_radius"]
+  L --> M["Subtract the tolerances, add the weighted heading and lateral terms"]
+  M --> N["Average over the evaluated points, add to the trajectory's cost"]
+  K --> N
+```
+
+### Cost
+
+For trajectory $k$ with the evaluated points $t \in T$ (every `trajectory_point_step`-th point,
+$N = |T|$): let $d_t$ be the distance from the point to the target line, $w_t$ the line's weight
+at the projection (interpolated between the segment's ends), $\psi_t$ the target heading (of the
+segment's nearer end) and $\theta_t$ the trajectory's heading. Then
+
+```math
+e_t =
+\begin{cases}
+\pi/2 & d_t > r \\
+\min\left(|\Delta_t|,\ \pi - |\Delta_t|\right) & \text{otherwise},
+\quad \Delta_t = \mathrm{wrap}(\theta_t - \psi_t)
+\end{cases}
+```
+
+```math
+C_k = \frac{1}{N} \sum_{t \in T,\ w_t > 0} w_t \left[
+W_h \max(0,\ e_t - \epsilon_h)^{p}
++ W_l \left(\frac{\max(0,\ \min(d_t, r) - \epsilon_l)}{0.1\ \mathrm{m}}\right)^{2}
+\right]
+```
+
+with $W_h$ = `cost_weight`, $p$ = `cost_power`, $W_l$ = `lateral_weight`, $r$ = `zone_radius`,
+$\epsilon_h$ = `heading_tolerance` and $\epsilon_l$ = `lateral_tolerance`. Folding the heading
+error into $[0, \pi/2]$ makes driving through backwards as good as forwards. There is no distance
+cut-off: a point beyond `zone_radius` is charged the worst heading and the capped lateral offset,
+so leaving the line sideways is never a way out of the cost. Note that, unlike most stock critics,
+`cost_power` applies to the heading error only, not to the weighted sum.
+
+## Parameters
+
+All parameters are read once, in `initialize()`, under `<controller>.NarrowPassageCritic.`.
+
+| Parameter | Type | Default | Description |
+| --- | --- | --- | --- |
+| `enabled` | bool | `true` | Enable the critic (common to all critics). |
+| `cost_power` | int | `2` | Power of the heading error. |
+| `cost_weight` | double | `40.0` | Weight of the heading term, per rad^`cost_power`. |
+| `lateral_weight` | double | `10.0` | Weight of the lateral term, per (offset / 0.1 m)^2. At the defaults a 0.1 m offset costs as much as a 0.5 rad heading error. |
+| `narrow_width` | double | `0.75` | Free width (lethal to lethal, across the path) below which the path is narrow, m. |
+| `max_probe` | double | `0.6` | How far to each side to look for a wall, m. Must be over `narrow_width` / 2. |
+| `lookahead_distance` | double | `1.6` | Local-costmap mode: path searched ahead of the robot for a passage, m. |
+| `approach_distance` | double | `0.7` | Lead-in length before a passage over which the weight ramps 0 to 1, m. |
+| `exit_distance` | double | `0.4` | Length after a passage still at full weight, m. At least the footprint's reach behind `base_link`. |
+| `zone_radius` | double | `0.4` | Lateral offset beyond which a point counts as off the line (worst heading, lateral offset capped), m. |
+| `heading_tolerance` | double | `0.05` | Heading error not charged, rad. |
+| `lateral_tolerance` | double | `0.02` | Lateral offset not charged, m. |
+| `costmap_centering` | double | `0.0` | Local-costmap mode: 0 = target line on the path, 1 = centre of the gap in the local costmap. |
+| `passage_centering` | double | `0.0` | Global-plan mode: 0 = target line on the plan's points, 1 = middle of the passage in the zone map. |
+| `half_width` | double | `0.19` | Half the robot's width plus any footprint padding, m (target repair). |
+| `repair_margin` | double | `0.01` | Extra clearance on top of `half_width` for the target repair, m. |
+| `sweep_length` | double | `0.36` | Reach of the body ahead of / behind `base_link` along the line (the longer of the two), m. |
+| `min_narrow_points` | int | `2` | Minimum consecutive narrow path points for a passage. |
+| `trajectory_point_step` | int | `4` | Evaluate every n-th trajectory point. |
+| `threshold_to_consider` | double | `0.3` | Distance to the goal within which the critic is off, m, so the goal critics can finish a goal inside a passage. |
+| `zone_map_topic` | string | `""` | `nav_msgs/OccupancyGrid` in a fixed frame whose lethal cells also count as walls (QoS reliable, transient local). `""` = local costmap only. |
+| `zone_map_lethal` | int | `65` | Occupancy value (0 to 100) from which a zone map cell is a wall. |
+| `global_plan_topic` | string | `""` | `nav_msgs/Path` in the zone map's frame for global-plan mode (QoS reliable, volatile). `""` = off; needs `zone_map_topic`. |
+| `global_activation_distance` | double | `1.6` | Global-plan mode: a passage is used when the robot is within this distance of its target line, m. |
+| `straight_lead_in` | double | `1.2` | Global-plan mode: length of the lead-in laid straight on the entry axis, m. At or above `approach_distance` the whole lead-in is straight. |
+| `lead_in_blend` | double | `0.3` | Global-plan mode: length over which the straight lead-in blends into the plan's points, m. |
+| `lead_in_line_yaw` | bool | `false` | Global-plan mode: take the lead-in's target yaw from the lead-in line's own direction instead of the blended yaw. Only with `straight_lead_in` < `approach_distance`. |
+| `publish_markers` | bool | `false` | Debug: publish the passages of each plan on `/narrow_passage_critic/passages` (`visualization_msgs/MarkerArray`, zone map frame; red = narrow stretch, yellow = lead-in, text = narrowest width). Needs `global_plan_topic`. |
+
+## Example configuration
+
+```yaml
+controller_server:
+  ros__parameters:
+    controller_plugins: ["FollowPath"]
+    FollowPath:
+      plugin: "nav2_mppi_controller::MPPIController"
+      critics: ["ConstraintCritic", "CostCritic", "GoalCritic", "GoalAngleCritic",
+                "PathAlignCritic", "PathFollowCritic", "PathAngleCritic",
+                "NarrowPassageCritic"]
+      NarrowPassageCritic:
+        enabled: true
+        cost_power: 2
+        cost_weight: 40.0
+        lateral_weight: 10.0
+        narrow_width: 0.75
+        max_probe: 0.6
+        lookahead_distance: 1.6
+        approach_distance: 0.7
+        exit_distance: 0.4
+        zone_radius: 0.4
+        heading_tolerance: 0.05
+        lateral_tolerance: 0.02
+        costmap_centering: 0.0
+        passage_centering: 0.0
+        half_width: 0.19
+        repair_margin: 0.01
+        sweep_length: 0.36
+        min_narrow_points: 2
+        trajectory_point_step: 4
+        threshold_to_consider: 0.3
+        # Global-plan mode: passages found once per plan in a map in a fixed frame. Both topics
+        # must be in the same frame, e.g. the map server's map and the planner server's plan.
+        # Leave both "" for local-costmap mode only.
+        zone_map_topic: "/map"
+        zone_map_lethal: 65
+        global_plan_topic: "/plan"
+        global_activation_distance: 1.6
+        straight_lead_in: 1.2
+        lead_in_blend: 0.3
+        lead_in_line_yaw: false
+        publish_markers: false
+```
+
+The zone map can be any occupancy grid in a fixed frame that keeps both sides of the passages,
+for example the static map or the output of a persistent mapping layer. The subscriptions (and the
+marker publisher) live on a private node, named after the controller node with the suffix
+`_narrow_passage`, that is spun by its own thread; the controller's node and executor are not
+touched. That node ignores the process's global arguments (so a `__node` remap does not give it
+the controller's name) and takes `use_sim_time` from the controller.
+
+## Tuning notes
+
+Change one parameter at a time and check the result offline first where possible (see
+[Offline harness](#offline-harness)).
+
+- **Geometry first.** Set `half_width` to half the robot's width plus the footprint padding that
+  the controller's collision check uses, `sweep_length` to the footprint's longest reach ahead of
+  or behind `base_link`, and `exit_distance` to at least the reach behind `base_link`. For example,
+  a robot 0.38 m wide with `base_link` 0.16 m from its front edge and 0.36 m from its rear edge:
+  `half_width` 0.19 (plus padding), `sweep_length` 0.36, `exit_distance` 0.4.
+- **`narrow_width`.** Set it to the width below which the robot can no longer turn freely. If it is
+  too large the critic is active over much of the driving, also in rooms where it only stiffens
+  path following; check how often the log reports a narrow path.
+- **`cost_weight`** sets how hard the critic holds the heading against the path critics. If the
+  robot still turns crooked inside the lead-in where the planner's path bends at the entry, raise
+  it; the critic should clearly outweigh `PathFollowCritic` and `PathAngleCritic` there.
+- **`lateral_weight`** holds the robot on the line. Too low and the robot drifts towards a jamb;
+  too high, combined with the delay between command and motion, and it starts to oscillate around
+  the line (frequent reversals of the turn command). Raise it in small steps.
+- **`approach_distance`** must be long enough to correct the expected lateral offset at the start
+  of the lead-in: if it is too short, the weight rises too late for the robot to move sideways
+  before the entry.
+- **Lead-in shape (global-plan mode).** The default lead-in is straight over its whole length. A
+  long straight lead-in leaves the plan wherever the plan bends before the passage; the critic then
+  pulls against the path critics, holding the robot at the entry heading too early and off the
+  plan, which can stall it. Then set `straight_lead_in` to about the robot's length and keep
+  `approach_distance` longer, so that only the last part is straight and the rest follows the plan.
+- **`lead_in_line_yaw`** (off by default). With a blended lead-in, where the plan bends before the
+  entry, the blended points can run in a different direction from the blended target yaw. Then
+  every move along the line pays heading cost and every turn towards the asked heading pays lateral
+  cost, and standing still at the lead-in's tail can become the cheapest choice. With
+  `lead_in_line_yaw: true` the target yaw is the line's own direction, which removed such stalls in
+  tests; but it can make tight passages reached through a bend worse, because the blended yaw
+  pre-rotates the robot before the corner and the line's own direction does not. Test it on the
+  passages that matter before enabling it.
+- **Centering.** If the zone map or the plan is offset from what the sensors see, try
+  `costmap_centering` (local-costmap mode) or `passage_centering` (global-plan mode). Planners tend
+  to keep the path in the middle of the wider space before a passage rather than in the passage's
+  own middle; `passage_centering: 1.0` moves the line to the passage's middle in the zone map.
+- **`threshold_to_consider`** switches the critic off near the goal so that `GoalCritic` and
+  `GoalAngleCritic` can finish a goal set inside a passage.
+- **`publish_markers: true`** shows the detected passages in RViz (add a MarkerArray display on
+  `/narrow_passage_critic/passages`).
+
+## Interaction with the stock critics
+
+- **CostCritic** remains responsible for collision avoidance; keep it. This critic does not look
+  at the footprint cost of trajectories, only at their distance and heading relative to the target
+  line. The target repair moves the line out of a wall's reach, but it does not guarantee a
+  collision-free line.
+- **PathAlignCritic / PathFollowCritic** pull towards the planner's path. Where that path bends at
+  a passage entry, they pull against the straight lead-in; inside a passage this critic should
+  dominate them (see `cost_weight`). Outside passages they act as usual.
+- **PathAngleCritic** uses a wide angular tolerance; inside passages this critic's tighter heading
+  term takes over. If `PathAngleCritic` is used in a forward-preference mode, it will still pull
+  towards facing forwards, while this critic accepts either direction.
+- **GoalCritic / GoalAngleCritic** take over within `threshold_to_consider` of the goal.
+
+## Limitations
+
+- Only lethal cells count as walls. Unknown cells (and an OccupancyGrid's `-1`) count as free, and
+  a ray that leaves the map counts as finding no wall.
+- Global-plan mode needs the plan in the zone map's frame; the plan is not transformed. Passage
+  detection in that mode uses the zone map only; walls only the local costmap sees affect the
+  target repair, not the detection. If the zone map misses one side of a passage, the critic falls
+  back to local-costmap mode for it.
+- A point with no wall within `max_probe` on one side is never narrow: a passage open on one side
+  (a single wall corner) is not detected, only handled by the target repair.
+- Only one passage is used at a time (the nearest one to the robot that it has not passed).
+- In global-plan mode with `passage_centering`, the target yaw on the passage points remains the
+  plan's own direction per point, also where the stretch has been straightened.
+- Several shape constants are fixed: the lateral normalisation (0.1 m), the length over which the
+  entry and exit axes are averaged (0.2 m), the yaw smoothing of the lead-in (+-0.15 m) and the
+  repair's sampling step along the body (0.05 m).
+- The marker topic `/narrow_passage_critic/passages` is absolute and therefore not namespaced.
+- Compute cost: the widths and the repair are ray marches through the grids, and the scoring is a
+  projection of every evaluated trajectory point onto the target line. In the offline harness this
+  took about 2 ms per cycle at roughly 850 rollouts on an embedded ARM computer.
+
+## Offline harness
+
+`test/critic_test.cpp` builds an offline harness that runs the critic on a snapshot (local
+costmap, path, robot pose; optionally a zone map and its transform), scores a fan of constant
+`(vx, wz)` rollouts like MPPI's, marks those whose footprint hits a lethal cell, and prints how the
+collision-free ones rank. Critic parameters can be overridden on the command line
+(`critic_test SNAPSHOT.txt narrow_width=0.8`); the file's header comment describes the snapshot
+format and the environment variables.
