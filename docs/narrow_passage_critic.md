@@ -74,12 +74,26 @@ The target line comes from one of two sources.
 
 ### Global-plan mode (zone map + global plan)
 
-Enabled when both `zone_map_topic` and `global_plan_topic` are set. The *zone map* is a
-`nav_msgs/OccupancyGrid` in a fixed frame; the global plan (`nav_msgs/Path`, e.g. the planner
-server's `plan` topic) must be in the same frame. The local costmap only holds what the sensors
-see now, so a jamb out of the cameras' view (a crooked approach) is missing from it and a
-passage is detected only when the robot is almost in it. The zone map keeps both sides of the
-passage, so the passage is known well before the robot gets there.
+Enabled when both `zone_map_topic` and `global_plan_topic` are set. The critic then works with
+three inputs:
+
+| Input | Where it comes from | What the critic uses it for |
+|---|---|---|
+| **Zone map** (`zone_map_topic`) | Any `nav_msgs/OccupancyGrid` in a fixed frame that another node publishes, for example the map server's `/map`, a SLAM map, or the output of a persistent mapping layer | Finding the passages along the plan (wall-to-wall widths) and, with `passage_centering`, the middle of each passage |
+| **Global plan** (`global_plan_topic`) | The planner server's `plan` topic (`nav_msgs/Path`) | Where the robot is going: the points whose widths are measured, and the shape of the lead-in |
+| **Local costmap** | MPPI's own costmap | Moving target points off walls the sensors see now (target repair), and the fallback mode when global-plan mode does not apply |
+
+**The critic does not build or modify the zone map.** It subscribes to the topic, keeps the
+latest message, and only reads it. The zone map can be the same map the global planner uses, but
+it does not have to be. What matters is that it holds both sides of each passage. The local
+costmap only holds what the sensors see now: on a crooked approach a jamb can be out of the
+cameras' view, so the passage would be detected only when the robot is almost in it. A map that
+keeps both sides lets the critic find the passage as soon as the plan is known.
+
+**The plan must be in the zone map's frame.** The critic does not transform the plan: it measures
+widths by stepping sideways from each plan point directly in the zone map's grid, so both have to
+share one frame (usually `map`). Only the result, the target line, is transformed into the local
+costmap's frame each cycle, using TF.
 
 Passages are found **once per plan** (and again when a new zone map arrives), in the zone map only:
 
@@ -265,7 +279,7 @@ All parameters are read once, in `initialize()`, under `<controller>.NarrowPassa
 | `min_narrow_points` | int | `2` | Minimum consecutive narrow path points for a passage. |
 | `trajectory_point_step` | int | `4` | Evaluate every n-th trajectory point. |
 | `threshold_to_consider` | double | `0.3` | Distance to the goal within which the critic is off, m, so the goal critics can finish a goal inside a passage. |
-| `zone_map_topic` | string | `""` | `nav_msgs/OccupancyGrid` in a fixed frame whose lethal cells also count as walls (QoS reliable, transient local). `""` = local costmap only. |
+| `zone_map_topic` | string | `""` | Topic of an existing `nav_msgs/OccupancyGrid` in a fixed frame, published by another node (e.g. `/map`); the critic only reads it. Used to find passages along the plan; its lethal cells also count as walls in the local-costmap mode (QoS reliable, transient local). `""` = local costmap only. |
 | `zone_map_lethal` | int | `65` | Occupancy value (0 to 100) from which a zone map cell is a wall. |
 | `global_plan_topic` | string | `""` | `nav_msgs/Path` in the zone map's frame for global-plan mode (QoS reliable, volatile). `""` = off; needs `zone_map_topic`. |
 | `global_activation_distance` | double | `1.6` | Global-plan mode: a passage is used when the robot is within this distance of its target line, m. |
@@ -319,9 +333,9 @@ controller_server:
         publish_markers: false
 ```
 
-The zone map can be any occupancy grid in a fixed frame that keeps both sides of the passages,
-for example the static map or the output of a persistent mapping layer. The subscriptions (and the
-marker publisher) live on a private node, named after the controller node with the suffix
+`zone_map_topic` can name any occupancy grid in a fixed frame that keeps both sides of the
+passages (see [Global-plan mode](#global-plan-mode-zone-map--global-plan) for what it is used for);
+the critic only subscribes to it. The subscriptions (and the marker publisher) live on a private node, named after the controller node with the suffix
 `_narrow_passage`, that is spun by its own thread; the controller's node and executor are not
 touched. That node ignores the process's global arguments (so a `__node` remap does not give it
 the controller's name) and takes `use_sim_time` from the controller.
