@@ -26,6 +26,9 @@ A further problem is the planner's path itself. A path planned for a robot that 
 often bends right at the entry of a passage, and a path that keeps to the middle of the wider
 space before a passage is not on the passage's own centre line. A robot that follows such a path
 arrives crooked or off centre, and then either stalls in front of a jamb or has to back out.
+The critic fixes the approach and the passage itself. It cannot fix a plan whose bend the body
+cannot follow: that needs a footprint-aware global planner (see
+[Dependency on the global planner](#dependency-on-the-global-planner)).
 
 ## When to use it, and when not
 
@@ -36,7 +39,9 @@ Use it when:
 - the robot stalls, oscillates or backs out at doorways with the stock critics, even though the
   global path through the doorway is collision free;
 - (global-plan mode) a map in a fixed frame is available that shows both sides of the passages,
-  for example the static map or a persistent mapping layer.
+  for example the static map or a persistent mapping layer;
+- the global plan is checked against the real footprint, or can be (see
+  [Dependency on the global planner](#dependency-on-the-global-planner)).
 
 It is of little use when:
 
@@ -498,6 +503,59 @@ Change one parameter at a time and check the result offline first where possible
   towards facing forwards, while this critic accepts either direction.
 - **GoalCritic / GoalAngleCritic** take over within `threshold_to_consider` of the goal.
 
+## Dependency on the global planner
+
+The critic works on the global plan; it never changes it. The plan decides:
+- where passages are looked for (widths are measured from the plan's points);
+- the shape of the lead-in beyond `straight_lead_in`;
+- the target yaws on the straight line;
+- with `curved_passages`, where the curved exit goes.
+
+Beyond the exit hold, MPPI follows the plan with the path critics. So the critic needs a plan
+along which the robot's **footprint**, not only its centre, stays clear of the walls. A planner for
+a round or point robot does not guarantee that.
+
+**Why a point-robot plan breaks it.** Planners such as `SmacPlanner2D` or NavFn plan for the robot's
+centre with a radius. To them, turning early is just a shorter path, so the plan often bends right at
+the end of a passage. Take a robot whose `base_link` is near the front, with a long body behind it.
+When `base_link` reaches that bend, the rear is still inside the passage, and turning there swings it
+into the side. Then:
+
+- **Exit hold vs path critics:** the exit hold asks for the passage axis, while `PathAlignCritic`,
+  `PathFollowCritic` and `PathAngleCritic` ask for the bend.
+- **`CostCritic` rejects both:** every rollout that turns enough to satisfy the path critics puts the
+  rear into the wall.
+- **Result:** no rollout satisfies everything, so the robot rocks between the two or stalls at the
+  exit until a new plan happens to bend later.
+- **Target repair doesn't help:** it moves the line sideways, away from a wall. It cannot move a
+  bend along the path, and inside a passage there is no room to move sideways.
+
+**Tuning the critics is not the fix.** On the robot this critic was developed on (`base_link` 0.11 m behind
+the front and 0.37 m ahead of the rear, 0.42 m wide padded), the plan through a 0.52 m gap between
+furniture bent at the exit. That bend overlapped the footprint by up to 4.4 cm, and the robot rocked
+in place for 15 s until the next replan. In a closed-loop simulation of that drive:
+- doubling this critic's `cost_weight` (120 → 240), widening `PathAngleCritic`'s `max_angle_to_furthest` (0.26 → 0.50 rad), or
+  lengthening `exit_distance` (0.03 → 0.20 m) each left 0 of 4 runs through on the first plan;
+- the same plan with the bend moved past the exit got 4 of 4 through, and the gap took 7 s instead
+  of 20 s.
+
+**What to use.** Use a global planner that checks the plan against the real footprint, turned along
+the path (turned by π where the robot reverses). On that robot, `GridBased` is the
+**footprint repair planner** (`jeeves_navigation/jeeves_footprint_repair_planner`). It wraps
+`SmacPlanner2D` and replaces stretches below a clearance with the smallest smooth curve along which
+the footprint clears, so the bend moves past the exit.
+- **How the critic gets it:** the repaired plan is what planner_server publishes on `plan`. That is
+  this critic's `global_plan_topic`, so the critic, MPPI's path critics and the behaviour tree all
+  see the same path.
+- **Checking against the zone map:** the repair checks the plan against the planner's map. Use the
+  same map as `zone_map_topic`, so the critic's passages and clearances and the repaired plan agree.
+- **Without such a planner:** the critic still works, but expect stalls or rocking at passage exits
+  where the plan turns early. The symptom is the robot turning back and forth at the exit, with
+  `CostCritic` high on both sides.
+
+There is no code dependency: the critic runs with any planner. The dependency is that its
+assumptions about the plan hold.
+
 ## Limitations
 
 - Only lethal cells count as walls. Unknown cells (and an OccupancyGrid's `-1`) count as free, and
@@ -509,6 +567,8 @@ Change one parameter at a time and check the result offline first where possible
 - A point with no wall within `max_probe` on one side is never narrow: a passage open on one side
   (a single wall corner) is not detected, only handled by the target repair.
 - Only one passage is used at a time (the nearest one to the robot that it has not passed).
+- The plan is taken as it is. A plan whose bend the footprint cannot follow (planned for the
+  robot's centre) is not corrected; see [Dependency on the global planner](#dependency-on-the-global-planner).
 - In global-plan mode with `passage_centering`, the target yaw on the straight line's passage
   points remains the plan's own direction per point, also where the stretch has been straightened.
 - With `curved_passages`, the two lines are compared once per plan and zone map, on the zone map
