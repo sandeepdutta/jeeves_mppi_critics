@@ -62,8 +62,11 @@ projection. The line consists of
   laid straight on the passage's entry axis so that the robot lines up while it still has room to
   turn;
 - the **passage** itself (the narrow stretch of the path), weight 1;
-- an **exit** laid straight on the passage's exit axis for `exit_distance`, weight 1, so that the
-  rear of the robot leaves the passage straight; then one point of weight 0.
+- an **exit** laid straight on the passage's exit axis for the *exit hold*, weight 1, so that the
+  part of the robot trailing `base_link` leaves the passage straight; then one point of weight 0.
+  The hold is `exit_distance`, or with `consider_footprint` the footprint's reach behind
+  `base_link` in the current direction of travel plus `exit_distance` (see
+  [Exit hold](#exit-hold)).
 
 A stretch of path is *narrow* where its free width, measured from lethal cell to lethal cell
 perpendicular to the path, is below `narrow_width`, for at least `min_narrow_points` consecutive
@@ -110,6 +113,8 @@ Passages are found **once per plan** (and again when a new zone map arrives), in
    through the middle. Per-point middles would follow every cell step of the map's walls.
 5. The plan before the entry, up to `approach_distance` along it, is kept with a smoothed
    direction (over +-0.15 m) for the lead-in.
+6. With `curved_passages`, a curved line and its exit are built next to the straight one and both
+   are checked with the footprint (see [Curved passages](#curved-passages)).
 
 ```mermaid
 flowchart TD
@@ -147,8 +152,10 @@ flowchart TD
   $s_\mathrm{approach}$ = `approach_distance`).
 - Optionally (`lead_in_line_yaw`), the lead-in's target yaw is replaced by the line's own
   direction over +-0.15 m (see [Tuning notes](#tuning-notes)).
-- **Passage** points at weight 1, **exit** points straight on the exit axis at weight 1 up to
-  `exit_distance`, then one point at weight 0.
+- **Passage** points at weight 1, **exit** points straight on the exit axis at weight 1 for the
+  exit hold, then one point at weight 0. With `curved_passages`, where the curved line is the
+  clearer one for the robot's direction of travel, the passage points are the curved line's and
+  the exit follows its continuation along the plan instead.
 
 ![Target line in global-plan mode. Top, with the defaults: the whole lead-in lies straight on the
 passage's entry axis, off the plan where the plan bends before the entry. Bottom, with
@@ -174,13 +181,13 @@ Used when global-plan mode is not configured, when there is no zone map or no tr
 when the plan is in another frame, or when no passage of the plan is near. It works on MPPI's
 pruned path in the local costmap's frame, every cycle:
 
-1. A window of the path from `exit_distance` (+ 0.1 m) behind the point closest to the robot (the
+1. A window of the path from the exit hold (+ 0.1 m) behind the point closest to the robot (the
    robot may already be inside a passage) to `lookahead_distance` ahead of it.
 2. For each point: arc length, direction, free width (the nearer wall of the local costmap and, if
    available, the zone map), narrow flag, and the target point; on narrow points the target moves
    by `costmap_centering` towards the centre of the gap the local costmap sees.
 3. Narrow runs shorter than `min_narrow_points` are dropped (one noisy cell is not a passage).
-4. Weights and targets: 1 on narrow points; 1 for `exit_distance` after a run, on the run's exit
+4. Weights and targets: 1 on narrow points; 1 for the exit hold after a run, on the run's exit
    axis carried straight on; over `approach_distance` before a run, a weight $r$ ramping from 0
    to 1, with the target moving from the path onto the run's entry axis carried straight back
    (blended by $r$) and the target yaw along the entry axis.
@@ -267,12 +274,16 @@ All parameters are read once, in `initialize()`, under `<controller>.NarrowPassa
 | `max_probe` | double | `0.6` | How far to each side to look for a wall, m. Must be over `narrow_width` / 2. |
 | `lookahead_distance` | double | `1.6` | Local-costmap mode: path searched ahead of the robot for a passage, m. |
 | `approach_distance` | double | `0.7` | Lead-in length before a passage over which the weight ramps 0 to 1, m. |
-| `exit_distance` | double | `0.4` | Length after a passage still at full weight, m. At least the footprint's reach behind `base_link`. |
+| `exit_distance` | double | `0.4` | Length after a passage still at full weight, m. At least the footprint's reach behind `base_link`. With `consider_footprint`, the margin added to that reach instead. |
+| `consider_footprint` | bool | `false` | Size the exit hold each cycle from the footprint and the direction of travel (see [Exit hold](#exit-hold)). |
 | `zone_radius` | double | `0.4` | Lateral offset beyond which a point counts as off the line (worst heading, lateral offset capped), m. |
 | `heading_tolerance` | double | `0.05` | Heading error not charged, rad. |
 | `lateral_tolerance` | double | `0.02` | Lateral offset not charged, m. |
 | `costmap_centering` | double | `0.0` | Local-costmap mode: 0 = target line on the path, 1 = centre of the gap in the local costmap. |
 | `passage_centering` | double | `0.0` | Global-plan mode: 0 = target line on the plan's points, 1 = middle of the passage in the zone map. |
+| `curved_passages` | bool | `false` | Global-plan mode: also build a curved line through each passage and use whichever line keeps the footprint further from the walls (see [Curved passages](#curved-passages)). |
+| `curve_window` | double | `0.4` | Arc length of the stretch centred together on the curved line, m (about the robot's length). |
+| `clearance_search` | double | `0.2` | Clearance beyond this counts as this much when the two lines are compared, m. |
 | `half_width` | double | `0.19` | Half the robot's width plus any footprint padding, m (target repair). |
 | `repair_margin` | double | `0.01` | Extra clearance on top of `half_width` for the target repair, m. |
 | `sweep_length` | double | `0.36` | Reach of the body ahead of / behind `base_link` along the line (the longer of the two), m. |
@@ -286,6 +297,8 @@ All parameters are read once, in `initialize()`, under `<controller>.NarrowPassa
 | `straight_lead_in` | double | `1.2` | Global-plan mode: length of the lead-in laid straight on the entry axis, m. At or above `approach_distance` the whole lead-in is straight. |
 | `lead_in_blend` | double | `0.3` | Global-plan mode: length over which the straight lead-in blends into the plan's points, m. |
 | `lead_in_line_yaw` | bool | `false` | Global-plan mode: take the lead-in's target yaw from the lead-in line's own direction instead of the blended yaw. Only with `straight_lead_in` < `approach_distance`. |
+| `lead_in_max_offset` | double | `0.0` | Global-plan mode: furthest a lead-in point may lie from the plan's own point at the same distance before the entry, m; the straight share is reduced to keep it within (0 = no cap). Only with `straight_lead_in` < `approach_distance`. |
+| `lead_in_weight_from_robot` | bool | `false` | Cap each lead-in point's weight at the weight where the robot is, so driving on along the lead-in costs no more than waiting. |
 | `publish_markers` | bool | `false` | Debug: publish the passages of each plan on `/narrow_passage_critic/passages` (`visualization_msgs/MarkerArray`, zone map frame; red = narrow stretch, yellow = lead-in, text = narrowest width). Needs `global_plan_topic`. |
 
 ## Example configuration
@@ -309,11 +322,15 @@ controller_server:
         lookahead_distance: 1.6
         approach_distance: 0.7
         exit_distance: 0.4
+        consider_footprint: false
         zone_radius: 0.4
         heading_tolerance: 0.05
         lateral_tolerance: 0.02
         costmap_centering: 0.0
         passage_centering: 0.0
+        curved_passages: false
+        curve_window: 0.4
+        clearance_search: 0.2
         half_width: 0.19
         repair_margin: 0.01
         sweep_length: 0.36
@@ -330,6 +347,8 @@ controller_server:
         straight_lead_in: 1.2
         lead_in_blend: 0.3
         lead_in_line_yaw: false
+        lead_in_max_offset: 0.0
+        lead_in_weight_from_robot: false
         publish_markers: false
 ```
 
@@ -340,6 +359,86 @@ the critic only subscribes to it. The subscriptions (and the marker publisher) l
 touched. That node ignores the process's global arguments (so a `__node` remap does not give it
 the controller's name) and takes `use_sim_time` from the controller.
 
+## Exit hold
+
+After a passage the target line runs straight on along the exit axis at full weight, so that the
+part of the body behind `base_link` is out of the passage before the robot turns. Which part that
+is depends on the direction of travel: driving forwards the rear trails, reversing the front does.
+For a robot whose `base_link` is far from the middle of its footprint the two differ a lot (0.36 m
+rear and 0.10 m front above), and a fixed `exit_distance` sized for the rear keeps a reversing
+robot straight well after its body has left the passage. Where the plan turns right after the
+passage, the hold then pulls against the path critics (`PathAngleCritic` turning into the bend)
+and the robot can stall at the exit until a new plan drops the passage.
+
+With `consider_footprint: true` the hold is computed every cycle:
+
+```mermaid
+flowchart TD
+    A[Footprint from the local costmap<br/>padded, base_link frame] --> B[rear = reach behind base_link<br/>front = reach ahead of it]
+    C[Robot heading vs MPPI path direction<br/>at the closest path point] --> D{angle}
+    D -- "< 70 deg: forwards" --> E[trailing = rear]
+    D -- "> 110 deg: reversing" --> F[trailing = front]
+    D -- "70-110 deg: across the path" --> G[trailing = longer of the two]
+    B --> E & F & G
+    E & F & G --> H[hold = trailing + exit_distance]
+```
+
+The direction comes from the heading, not the velocity, so it is also right when the robot has
+stopped, and the band around 90 degrees keeps the hold from switching back and forth while the robot
+turns in place. The footprint is read every cycle, so a footprint that changes at run time (for
+example with an arm) is followed. Without a footprint (no costmap) the hold is `exit_distance`.
+The same hold sets how far behind the robot the local-costmap window starts. The log lines report
+the hold in use.
+
+With the rear reach plus a margin equal to the old fixed value, driving forwards is unchanged; only
+reversing exits get shorter. In the offline harness, on a scene with a 0.60 m stretch followed by
+a turn (robot reversing, footprint 0.37 m rear and 0.11 m front, margin 0.03 m), turning towards
+the plan at 0.15 m/s cost 0.2 / 1.5 / 4.3 for 0.15 / 0.30 / 0.45 rad/s instead of 5.8 / 29 / 70
+with `exit_distance` 0.4, and the same scene driven forwards gave identical results.
+
+## Curved passages
+
+With `passage_centering` the whole narrow stretch moves by one offset across its mean axis, so the
+line through it is straight even where the passage curves or bends in an S, and the exit hold then
+carries it on straight along the exit axis while the plan turns. In a curved passage that holds
+the body against one side, and where the plan turns just after the passage the straight exit can
+put the trailing corner into the wall.
+
+With `curved_passages: true` each passage also gets a curved line, and the critic uses whichever of
+the two keeps the footprint further from the walls:
+
+```mermaid
+flowchart TD
+    A[Passage: straight line from passage_centering] --> B[Curved line: per point, the corridor free<br/>over curve_window of the stretch, across that window's own axis;<br/>passage_centering of the way to its middle; smoothed]
+    B --> C[Curved exit: the plan beyond the stretch,<br/>keeping the line's last offset from the plan]
+    A --> D[Straight exit: on along the exit axis]
+    C --> E[Footprint clearance to the zone map over the stretch<br/>and the longest exit hold, forwards and reversing]
+    D --> E
+    E --> F{Each cycle: direction of travel<br/>from the robot's heading}
+    F -- forwards / reversing --> G[Line clearer in that direction]
+    F -- across the path --> H[Line whose worse direction is clearer]
+    G & H --> I[Target line; a tie keeps the straight line]
+```
+
+- The clearance is the smallest distance between the footprint polygon and a lethal zone-map cell
+  over every point of the line, the robot facing along the line's direction (forwards) or against
+  it (reversing), negative where a cell lies inside the footprint, capped at `clearance_search`.
+- On the curved line the target headings are the line's own direction over +-0.15 m; on the
+  straight line they stay the plan's.
+- The direction of travel is the one the [exit hold](#exit-hold) uses (heading against MPPI's
+  path), so it is available whether or not `consider_footprint` is set.
+- A straight passage gives the same line both ways, so the straight one is kept; the option only
+  changes passages where curving buys clearance.
+- The markers show the line in use for the direction of travel when the passages were computed.
+- The log line of a new plan lists both lines' clearances per passage, and the per-cycle line says
+  when the curved line is in use.
+
+In the offline harness on 42 snapshots with passages (doorways, a curved corridor, gaps between
+furniture), the option off gave output identical to the critic without it. With it on, the curved
+line was used where it was clearer, for example +0.081 m against +0.045 m in a corridor with a turn
+right after it, and +0.029 m against +0.005 m reversing through a doorway whose plan bends at the exit.
+No target line came closer to a wall than with the straight line.
+
 ## Tuning notes
 
 Change one parameter at a time and check the result offline first where possible (see
@@ -349,7 +448,8 @@ Change one parameter at a time and check the result offline first where possible
   the controller's collision check uses, `sweep_length` to the footprint's longest reach ahead of
   or behind `base_link`, and `exit_distance` to at least the reach behind `base_link`. For example,
   a robot 0.38 m wide with `base_link` 0.16 m from its front edge and 0.36 m from its rear edge:
-  `half_width` 0.19 (plus padding), `sweep_length` 0.36, `exit_distance` 0.4.
+  `half_width` 0.19 (plus padding), `sweep_length` 0.36, `exit_distance` 0.4. For a robot that
+  drives both ways, use `consider_footprint` with `exit_distance` as a small margin instead.
 - **`narrow_width`.** Set it to the width below which the robot can no longer turn freely. If it is
   too large the critic is active over much of the driving, also in rooms where it only stiffens
   path following; check how often the log reports a narrow path.
@@ -409,8 +509,11 @@ Change one parameter at a time and check the result offline first where possible
 - A point with no wall within `max_probe` on one side is never narrow: a passage open on one side
   (a single wall corner) is not detected, only handled by the target repair.
 - Only one passage is used at a time (the nearest one to the robot that it has not passed).
-- In global-plan mode with `passage_centering`, the target yaw on the passage points remains the
-  plan's own direction per point, also where the stretch has been straightened.
+- In global-plan mode with `passage_centering`, the target yaw on the straight line's passage
+  points remains the plan's own direction per point, also where the stretch has been straightened.
+- With `curved_passages`, the two lines are compared once per plan and zone map, on the zone map
+  only; obstacles that only the local costmap sees are left to the target repair and the cost
+  critics.
 - Several shape constants are fixed: the lateral normalisation (0.1 m), the length over which the
   entry and exit axes are averaged (0.2 m), the yaw smoothing of the lead-in (+-0.15 m) and the
   repair's sampling step along the body (0.05 m).

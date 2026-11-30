@@ -199,6 +199,8 @@ All parameters are read under the critic's namespace, e.g. `FollowPath.ApproachS
 | `narrow_speed` | double | `0.12` | Speed limit in a narrow passage, m/s. |
 | `narrow_decel` | double | `0.1` | Deceleration of the braking curve before a narrow passage, m/s^2. |
 | `narrow_margin` | double | `0.36` | Path distance either side of a narrow point the limit holds for, m: the longer overhang of the footprint from the robot's origin. |
+| `narrow_zones_topic` | string | `""` | `visualization_msgs/MarkerArray` topic whose `lead_in` and `passage` line strips are the narrow zones instead of costmap probing (e.g. NarrowPassageCritic's `/narrow_passage_critic/passages` with `publish_markers`): `narrow_speed` over lead-ins and passages, held `narrow_margin` after each passage. Costmap probing until markers arrive or when their frame cannot be transformed. `""` = probing only. |
+| `narrow_zone_match` | double | `0.2` | With `narrow_zones_topic`: a path point within this distance of a zone line is in the zone, m. |
 | `heading_enabled` | bool | `true` | Limit the speed of trajectory points whose heading is far off the path ahead. |
 | `heading_lookahead` | double | `0.5` | Path distance ahead whose direction the trajectory heading is compared to, m. |
 | `heading_threshold` | double | `0.35` | Heading gap (folded to [0, pi/2]) above which the speed is limited, rad. |
@@ -239,6 +241,8 @@ controller_server:
         narrow_speed: 0.12
         narrow_decel: 0.1
         narrow_margin: 0.36
+        narrow_zones_topic: ""
+        narrow_zone_match: 0.2
         heading_enabled: true
         heading_lookahead: 0.5
         heading_threshold: 0.35
@@ -251,6 +255,18 @@ controller_server:
 
 The plugin library has to be exported for `nav2_mppi_controller`'s `CriticFunction` pluginlib
 class (the critic manager loads `"ApproachSpeedCritic"` as `mppi::critics::ApproachSpeedCritic`).
+
+## Narrow zones from markers
+
+Costmap probing treats every gap under `narrow_width` alike, so a long corridor a little under it
+is driven at `narrow_speed` from end to end, although the robot is lined up in it and only the
+entry needs care. With `narrow_zones_topic` the zones are the passages another component already
+treats as narrow, for example NarrowPassageCritic's passage markers (its global-plan passages,
+from a persistent map): the limit covers each passage's lead-in, so the robot is slow before it
+reaches the entry, and the passage itself plus `narrow_margin` after it. Stretches of a corridor
+that are not marked are driven at the other terms' limits. On a recorded corridor drive (a 2 m
+corridor of 0.58-0.63 m gaps, held at 0.10-0.12 m/s end to end with probing) the limit with the
+markers covered the marked entry and its lead-in, and ended about 0.7 m into the corridor.
 
 ## Tuning notes
 

@@ -32,6 +32,10 @@
 //   CRITIC_TEST_TRAJ, _OUT    score given trajectories instead of the fan (see below).
 //   CRITIC_TEST_ZONE=1        print the target line with each point's clearance.
 //   CRITIC_TEST_VX=v          also list every rollout at forward speed v.
+//   CRITIC_TEST_FOOTPRINT="rear front half"  robot rectangle in base_link, m (reach behind
+//                             and ahead of base_link, half width; padding included) for the
+//                             collision check and consider_footprint, and print the exit
+//                             hold. Default 0.36 0.16 0.19.
 
 #include <cmath>
 #include <cstdio>
@@ -68,6 +72,19 @@ public:
     logger_ = node->get_logger();
     initialize();
   }
+  /// Footprint for consider_footprint (no Costmap2DROS here): the rectangle used for the
+  /// harness's collision check.
+  std::vector<geometry_msgs::msg::Point> robotFootprint() const override
+  {
+    std::vector<geometry_msgs::msg::Point> fp(4);
+    fp[0].x = -rear; fp[0].y = half;
+    fp[1].x = -rear; fp[1].y = -half;
+    fp[2].x = front; fp[2].y = -half;
+    fp[3].x = front; fp[3].y = half;
+    return fp;
+  }
+  float rear{0.36f}, front{0.16f}, half{0.19f};  ///< Footprint reach behind / ahead, half width, m
+  using NarrowPassageCritic::exit_hold_;
   using NarrowPassageCritic::setZoneMap;
   using NarrowPassageCritic::setZoneTransform;
   using NarrowPassageCritic::setGlobalPlan;
@@ -132,6 +149,12 @@ int main(int argc, char ** argv)
 
   mppi::ParametersHandler ph(node);
   mppi::critics::NarrowPassageCriticTest critic;
+  // CRITIC_TEST_FOOTPRINT="rear front half": the robot rectangle in base_link, m (reach behind and
+  // ahead of base_link, half width; padding included), for the collision check and
+  // consider_footprint. Default 0.36 0.16 0.19.
+  if (const char * fp = std::getenv("CRITIC_TEST_FOOTPRINT")) {
+    std::sscanf(fp, "%f %f %f", &critic.rear, &critic.front, &critic.half);
+  }
   critic.setup(node, &ph, &costmap);
   if (const char * map_file = std::getenv("CRITIC_TEST_MAP")) {
     std::ifstream mf(map_file);
@@ -223,7 +246,7 @@ int main(int argc, char ** argv)
   std::vector<bool> hits(B, false);
   // Example rectangular footprint, base_link frame, m: rear edge, front edge, half width. The
   // collision check samples it on a 0.025 m grid every 4th trajectory point.
-  const float fx0 = -0.36f, fx1 = 0.16f, fy = 0.19f;
+  const float fx0 = -critic.rear, fx1 = critic.front, fy = critic.half;
   for (unsigned int b = 0; b < B; ++b) {
     float x = rx, y = ry, th = ryaw;
     for (int t = 0; t < T; ++t) {
@@ -282,6 +305,9 @@ int main(int argc, char ** argv)
   std::printf(
     "robot (%.2f, %.2f, %.0f deg)  zone %zu points  narrowest %.2f m  repaired %d\n", rx, ry,
     ryaw * 180.0 / M_PI, critic.zoneSize(), critic.minWidth(), critic.repaired());
+  if (std::getenv("CRITIC_TEST_FOOTPRINT")) {
+    std::printf("exit hold %.3f m\n", critic.exit_hold_);
+  }
   if (std::getenv("CRITIC_TEST_ZONE")) {
     // The target line, with how close the robot on it would come to a lethal cell.
     for (size_t k = 0; k < critic.zone().size(); k += 2) {

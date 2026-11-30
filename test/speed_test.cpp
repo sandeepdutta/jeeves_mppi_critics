@@ -19,8 +19,8 @@
 //
 //   speed_test SNAPSHOT.txt [param=value ...]     e.g. goal_decel=0.1 turn_max_angular=0.5
 //
-// Parameters are given without the critic's prefix; "true"/"false" are booleans, values with a
-// '.' doubles, anything else integers.
+// Parameters are given without the critic's prefix; "true"/"false" are booleans, other
+// non-numeric values strings, numbers with a '.' doubles, other numbers integers.
 //
 // Snapshot format (whitespace separated text):
 //   width height resolution origin_x origin_y   costmap size (cells), m/cell, origin (m)
@@ -33,6 +33,9 @@
 //   SPEED_TEST_FAN=1    score a fan of constant (vx, wz) rollouts from the robot's pose instead
 //   SPEED_TEST_V0       initial speed of the braking rollouts, m/s (default 0.28)
 //   GOAL_WEIGHT         weight of the GoalCritic approximation printed alongside (default 16)
+//   SPEED_TEST_ZONES    narrow zones instead of costmap probing (needs narrow_enabled=true and
+//                       narrow_zones_topic set): a text file, one line per zone line,
+//                       "lead_in|passage x y x y ..." in the snapshot's (costmap) frame
 
 #include <algorithm>
 #include <cmath>
@@ -40,6 +43,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <memory>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -85,8 +89,12 @@ int main(int argc, char ** argv)
     const auto eq = a.find('=');
     const std::string key = "FollowPath.ApproachSpeedCritic." + a.substr(0, eq);
     const std::string val = a.substr(eq + 1);
+    const bool numeric = !val.empty() &&
+      val.find_first_not_of("0123456789.-+eE") == std::string::npos;
     if (val == "true" || val == "false") {
       overrides.emplace_back(key, val == "true");
+    } else if (!numeric) {
+      overrides.emplace_back(key, val);
     } else if (val.find('.') != std::string::npos) {
       overrides.emplace_back(key, std::stod(val));
     } else {
@@ -129,6 +137,29 @@ int main(int argc, char ** argv)
   mppi::ParametersHandler ph(node);
   mppi::critics::ApproachSpeedCriticTest critic;
   critic.setup(node, &ph, &costmap);
+  if (const char * zf = std::getenv("SPEED_TEST_ZONES")) {
+    auto ma = std::make_shared<visualization_msgs::msg::MarkerArray>();
+    std::ifstream zs(zf);
+    std::string line;
+    while (std::getline(zs, line)) {
+      std::istringstream ls(line);
+      visualization_msgs::msg::Marker mk;
+      ls >> mk.ns;
+      mk.header.frame_id = "snapshot";
+      mk.type = visualization_msgs::msg::Marker::LINE_STRIP;
+      mk.action = visualization_msgs::msg::Marker::ADD;
+      geometry_msgs::msg::Point p;
+      while (ls >> p.x >> p.y) {
+        mk.points.push_back(p);
+      }
+      if (!mk.ns.empty()) {
+        ma->markers.push_back(mk);
+      }
+    }
+    critic.setZoneMarkers(ma);
+    critic.setZonesTransform(0.0f, 0.0f, 0.0f);
+    std::printf("narrow zones: %zu lines from %s\n", ma->markers.size(), zf);
+  }
 
   // Distance along the plan from the point nearest the robot (as the critic computes it), and
   // at(d, ...): the pose at distance d along the plan, interpolated, heading along the segment.

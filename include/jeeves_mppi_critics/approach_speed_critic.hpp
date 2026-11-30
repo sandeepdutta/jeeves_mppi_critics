@@ -15,9 +15,14 @@
 #ifndef JEEVES_MPPI_CRITICS__APPROACH_SPEED_CRITIC_HPP_
 #define JEEVES_MPPI_CRITICS__APPROACH_SPEED_CRITIC_HPP_
 
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <vector>
 
 #include "nav2_mppi_controller/critic_function.hpp"
+#include "visualization_msgs/msg/marker_array.hpp"
 #include "nav2_mppi_controller/models/state.hpp"
 #include "nav2_mppi_controller/tools/utils.hpp"
 
@@ -49,7 +54,10 @@ namespace mppi::critics
  *     before it.
  *   - narrow passages (narrow_enabled): where the costmap's lethal-to-lethal width across the
  *     path is below narrow_width, the limit is narrow_speed, held narrow_margin of path either
- *     side, with a braking curve (narrow_decel) before it.
+ *     side, with a braking curve (narrow_decel) before it. With narrow_zones_topic, the narrow
+ *     zones come instead from another node's passage markers (e.g. NarrowPassageCritic's lead-in
+ *     and passage lines): narrow_speed over the lead-ins and passages, held narrow_margin after
+ *     each passage, with the same braking curve before.
  *   - heading gap (heading_enabled): evaluated per trajectory point. Where the trajectory's
  *     heading differs from the path's direction heading_lookahead further along by more than
  *     heading_threshold, the limit is the speed at which heading_max_angular closes the gap
@@ -73,9 +81,34 @@ class ApproachSpeedCritic : public CriticFunction
 {
 public:
   /**
-   * @brief Initialize critic: read the parameters and log them
+   * @brief Stop the marker subscription's thread (narrow_zones_topic)
+   */
+  ~ApproachSpeedCritic() override;
+
+  /**
+   * @brief Initialize critic: read the parameters and log them; with narrow_zones_topic, start
+   * a private node and thread for the marker subscription
    */
   void initialize() override;
+
+  /**
+   * @brief Store the latest narrow-zone markers (subscription callback; also usable from offline
+   * tests)
+   *
+   * @param markers [in] Marker array: LINE_STRIP markers in namespace "lead_in" (approach) and
+   * "passage" (narrow stretch); other markers are ignored
+   */
+  void setZoneMarkers(visualization_msgs::msg::MarkerArray::ConstSharedPtr markers);
+
+  /**
+   * @brief Fix the transform from the markers' frame into the costmap's frame instead of looking
+   * it up in TF (offline tests without a Costmap2DROS)
+   *
+   * @param x [in] Translation x, m
+   * @param y [in] Translation y, m
+   * @param yaw [in] Rotation, rad
+   */
+  void setZonesTransform(float x, float y, float yaw);
 
   /**
    * @brief Evaluate the cost of trajectory speed above the speed limit along the path
@@ -119,6 +152,9 @@ protected:
   float narrow_speed_{0.12f};  ///< Speed limit in a narrow passage, m/s
   float narrow_decel_{0.1f};  ///< Deceleration of the braking curve before a passage, m/s^2
   float narrow_margin_{0.36f};  ///< Path either side of a narrow point the limit holds for, m
+  /// Marker topic whose lead-in and passage lines are the narrow zones ("" = costmap probing)
+  std::string narrow_zones_topic_;
+  float narrow_zone_match_{0.2f};  ///< Path point within this of a zone line is in the zone, m
   bool heading_enabled_{true};  ///< Limit the speed of trajectory points far off the path
   float heading_lookahead_{0.5f};  ///< Path distance ahead the heading is compared to, m
   float heading_threshold_{0.35f};  ///< Heading gap above which the speed is limited, rad
@@ -139,6 +175,36 @@ protected:
    * narrow_probe or the probe leaves the costmap
    */
   float probeLethal(float x, float y, float dx, float dy) const;
+
+  /**
+   * @struct mppi::critics::ApproachSpeedCritic::ZoneSegment
+   * @brief One segment of a narrow-zone line in the costmap frame
+   */
+  struct ZoneSegment
+  {
+    float x0, y0, x1, y1;  ///< End points, m
+    bool passage;  ///< On a passage line (else a lead-in line)
+  };
+
+  /**
+   * @brief Rebuild zones_ in the costmap frame from the latest markers
+   *
+   * @return True if markers were received and could be transformed (zones_ may then be empty:
+   * no passages on the current plan); false to fall back to costmap probing
+   */
+  bool updateZones();
+
+  std::mutex zones_mutex_;  ///< Guards zone_markers_
+  /// Latest narrow-zone markers received
+  visualization_msgs::msg::MarkerArray::ConstSharedPtr zone_markers_;
+  std::vector<ZoneSegment> zones_;  ///< This cycle's zone segments, costmap frame
+  bool fixed_zone_tf_{false};  ///< Use the transform below instead of TF (tests)
+  float zt_x_{0.0f}, zt_y_{0.0f}, zt_yaw_{0.0f};  ///< Fixed markers -> costmap transform
+  rclcpp::Node::SharedPtr sub_node_;  ///< Private node for the marker subscription
+  rclcpp::executors::SingleThreadedExecutor::SharedPtr sub_exec_;  ///< Executor of sub_node_
+  std::thread sub_thread_;  ///< Thread spinning sub_exec_
+  /// Marker subscription
+  rclcpp::Subscription<visualization_msgs::msg::MarkerArray>::SharedPtr zones_sub_;
 
   int start_{0};  ///< Index of the path point nearest the robot
   /// Distance along the path from start_ (0 before it), m; path direction per point, rad;

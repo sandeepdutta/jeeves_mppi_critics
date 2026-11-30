@@ -19,6 +19,8 @@
 #include <limits>
 
 #include "nav2_costmap_2d/cost_values.hpp"
+#include "rclcpp/qos.hpp"
+#include "tf2/exceptions.h"
 
 namespace mppi::critics
 {
@@ -79,6 +81,19 @@ void ApproachSpeedCritic::initialize()
   // part of the robot is in it: set it to the longer overhang of the footprint from the robot's
   // origin (e.g. a 0.36 m rear overhang), since a bidirectional robot can lead with either end.
   getParam(narrow_margin_, "narrow_margin", 0.36f);       // m
+  // Narrow zones from markers (option, "" = off): a visualization_msgs/MarkerArray topic whose
+  // LINE_STRIP markers in namespace "lead_in" (the approach) and "passage" (the narrow stretch)
+  // mark where the robot is to go slowly, e.g. NarrowPassageCritic's
+  // /narrow_passage_critic/passages (publish_markers). The costmap probing above treats every
+  // gap under narrow_width alike, so a long corridor a little under it is driven at
+  // narrow_speed throughout; the markers follow the passages another critic actually treats as
+  // narrow, and their lead-ins start the slow zone early. With markers: narrow_speed over the
+  // lead-ins and passages, held narrow_margin after each passage, braking (narrow_decel) before.
+  // A path point counts as in a zone within narrow_zone_match of a zone line (the lines may be
+  // centred in the passage rather than on the path). Until markers arrive, or when their frame
+  // cannot be transformed, the costmap probing is used.
+  getParam(narrow_zones_topic_, "narrow_zones_topic", std::string(""));
+  getParam(narrow_zone_match_, "narrow_zone_match", 0.2f);   // m
   // Heading gap: where a trajectory point's heading (either direction of travel) differs from the
   // path's direction heading_lookahead further along by more than heading_threshold, speed such
   // that heading_max_angular closes the gap over the lookahead (v = w * lookahead / gap).
@@ -106,6 +121,124 @@ void ApproachSpeedCritic::initialize()
     turn_max_angular_, turn_min_speed_, turn_decel_, narrow_enabled_ ? "on" : "off",
     narrow_width_, narrow_speed_, narrow_decel_, heading_enabled_ ? "on" : "off",
     heading_threshold_, heading_lookahead_, heading_max_angular_, heading_min_speed_);
+  if (narrow_enabled_ && !narrow_zones_topic_.empty()) {
+    // As NarrowPassageCritic: a private node with its own executor and thread, so the
+    // controller's node and executor are never involved.
+    auto node = parent_.lock();
+    rclcpp::NodeOptions opts;
+    opts.use_global_arguments(false);
+    opts.start_parameter_services(false);
+    opts.start_parameter_event_publisher(false);
+    bool sim_time = false;
+    if (node && node->has_parameter("use_sim_time")) {
+      sim_time = node->get_parameter("use_sim_time").as_bool();
+    }
+    opts.parameter_overrides({rclcpp::Parameter("use_sim_time", sim_time)});
+    sub_node_ = std::make_shared<rclcpp::Node>(
+      std::string(node ? node->get_name() : "controller") + "_approach_speed",
+      node ? node->get_namespace() : "/", opts);
+    zones_sub_ = sub_node_->create_subscription<visualization_msgs::msg::MarkerArray>(
+      narrow_zones_topic_, rclcpp::QoS(1).reliable().transient_local(),
+      [this](visualization_msgs::msg::MarkerArray::ConstSharedPtr m) {setZoneMarkers(m);});
+    sub_exec_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
+    sub_exec_->add_node(sub_node_);
+    sub_thread_ = std::thread([exec = sub_exec_]() {exec->spin();});
+    RCLCPP_INFO(
+      logger_, "ApproachSpeedCritic: narrow zones from the markers on '%s' (match %.2f m)",
+      narrow_zones_topic_.c_str(), narrow_zone_match_);
+  }
+}
+
+// Stops the private executor and waits for its thread, so no callback runs on a destroyed critic.
+ApproachSpeedCritic::~ApproachSpeedCritic()
+{
+  if (sub_exec_) {
+    sub_exec_->cancel();
+  }
+  if (sub_thread_.joinable()) {
+    sub_thread_.join();
+  }
+}
+
+// Subscription thread: only swaps the pointer; updateZones() takes it on the control thread.
+void ApproachSpeedCritic::setZoneMarkers(
+  visualization_msgs::msg::MarkerArray::ConstSharedPtr markers)
+{
+  std::lock_guard<std::mutex> lock(zones_mutex_);
+  zone_markers_ = markers;
+}
+
+void ApproachSpeedCritic::setZonesTransform(float x, float y, float yaw)
+{
+  fixed_zone_tf_ = true;
+  zt_x_ = x;
+  zt_y_ = y;
+  zt_yaw_ = yaw;
+}
+
+// The markers' lead-in and passage line strips, moved into the costmap's frame with the fixed
+// transform (tests) or the latest TF transform from the markers' frame.
+bool ApproachSpeedCritic::updateZones()
+{
+  visualization_msgs::msg::MarkerArray::ConstSharedPtr markers;
+  {
+    std::lock_guard<std::mutex> lock(zones_mutex_);
+    markers = zone_markers_;
+  }
+  if (!markers) {
+    return false;
+  }
+  zones_.clear();
+  std::string frame;
+  for (const auto & m : markers->markers) {
+    if (m.type == visualization_msgs::msg::Marker::LINE_STRIP && !m.header.frame_id.empty()) {
+      frame = m.header.frame_id;
+      break;
+    }
+  }
+  if (frame.empty()) {
+    return true;  // no lines: no passages on the current plan
+  }
+  float tx = zt_x_, ty = zt_y_, tyaw = zt_yaw_;
+  if (!fixed_zone_tf_) {
+    if (!costmap_ros_) {
+      return false;
+    }
+    try {
+      const auto t = costmap_ros_->getTfBuffer()->lookupTransform(
+        costmap_ros_->getGlobalFrameID(), frame, tf2::TimePointZero);
+      const auto & q = t.transform.rotation;
+      tx = static_cast<float>(t.transform.translation.x);
+      ty = static_cast<float>(t.transform.translation.y);
+      tyaw = static_cast<float>(
+        std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)));
+    } catch (const tf2::TransformException & e) {
+      RCLCPP_WARN_THROTTLE(
+        logger_, *parent_.lock()->get_clock(), 5000,
+        "ApproachSpeedCritic: no transform %s -> %s for the narrow zones (%s); probing the "
+        "costmap", frame.c_str(), costmap_ros_->getGlobalFrameID().c_str(), e.what());
+      return false;
+    }
+  }
+  const float c = std::cos(tyaw), sn = std::sin(tyaw);
+  for (const auto & m : markers->markers) {
+    if (m.type != visualization_msgs::msg::Marker::LINE_STRIP ||
+      m.action != visualization_msgs::msg::Marker::ADD ||
+      (m.ns != "lead_in" && m.ns != "passage"))
+    {
+      continue;
+    }
+    const bool passage = m.ns == "passage";
+    for (size_t i = 0; i + 1 < m.points.size(); ++i) {
+      const float ax = static_cast<float>(m.points[i].x), ay = static_cast<float>(m.points[i].y);
+      const float bx = static_cast<float>(m.points[i + 1].x);
+      const float by = static_cast<float>(m.points[i + 1].y);
+      zones_.push_back(
+        {c * ax - sn * ay + tx, sn * ax + c * ay + ty, c * bx - sn * by + tx, sn * bx + c * by + ty,
+          passage});
+    }
+  }
+  return true;
 }
 
 // Steps cell by cell (from half a cell out) along (dx, dy) up to narrow_probe and returns the
@@ -211,7 +344,35 @@ void ApproachSpeedCritic::score(CriticData & data)
     }
     brake(raw_, turn_decel_);
   }
-  if (narrow_enabled_ && costmap_ != nullptr) {
+  if (narrow_enabled_ && !narrow_zones_topic_.empty() && updateZones()) {
+    // Zones from the markers: narrow_speed on path points near a lead-in or passage line, held
+    // narrow_margin of path after the last point near a passage line.
+    raw_.assign(n, kNone);
+    const float match2 = narrow_zone_match_ * narrow_zone_match_;
+    for (int k = start_; k < n; ++k) {
+      bool in = false, in_passage = false;
+      for (const auto & z : zones_) {
+        const float sx = z.x1 - z.x0, sy = z.y1 - z.y0;
+        const float len2 = sx * sx + sy * sy;
+        float u = len2 > 1e-9f ? ((px(k) - z.x0) * sx + (py(k) - z.y0) * sy) / len2 : 0.0f;
+        u = std::min(1.0f, std::max(0.0f, u));
+        const float qx = z.x0 + u * sx - px(k), qy = z.y0 + u * sy - py(k);
+        if (qx * qx + qy * qy <= match2) {
+          in = true;
+          in_passage = in_passage || z.passage;
+        }
+      }
+      if (in) {
+        raw_[k] = narrow_speed_;
+      }
+      if (in_passage) {
+        for (int m = k; m < n && path_s_[m] - path_s_[k] <= narrow_margin_; ++m) {
+          raw_[m] = narrow_speed_;
+        }
+      }
+    }
+    brake(raw_, narrow_decel_);
+  } else if (narrow_enabled_ && costmap_ != nullptr) {
     raw_.assign(n, kNone);
     for (int k = start_; k < n; ++k) {
       // Across the path: (-sin, cos) is left.
