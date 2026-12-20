@@ -69,7 +69,7 @@ public:
    * @brief Evaluate the heading cost of each trajectory against the path's local direction
    * (not considered within threshold_to_consider of the goal)
    *
-   * @param[in,out] data Critic data: reads the robot pose, goal, path and trajectories, and adds
+   * @param data [in,out] Critic data: reads the robot pose, goal, path and trajectories, and adds
    * the heading cost of each trajectory to data.costs
    */
   void score(CriticData & data) override;

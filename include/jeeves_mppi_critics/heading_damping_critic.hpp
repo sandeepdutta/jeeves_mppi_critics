@@ -71,8 +71,8 @@ class HeadingDampingCritic : public CriticFunction
 {
 public:
   /**
-    * @brief Initialize critic: read the parameters and get the node clock
-    */
+   * @brief Initialize critic: read the parameters and get the node clock
+   */
   void initialize() override;
 
   /**
@@ -101,11 +101,11 @@ public:
 
 protected:
   /**
-    * @brief Predict the rotation still to come from the command history
-    * @param now [in] Time to predict at, s (same time base as the history)
-    * @return Rotation (rad) the robot will still make if the command went to zero at
-    * `now`: the commands still inside the dead time plus what the lag holds
-    */
+   * @brief Predict the rotation still to come from the command history
+   * @param now [in] Time to predict at, s (same time base as the history)
+   * @return Rotation (rad) the robot will still make if the command went to zero at
+   * `now`: the commands still inside the dead time plus what the lag holds
+   */
   float pending(double now) const;
 
   unsigned int power_{1};  ///< Power applied to each trajectory point's penalty

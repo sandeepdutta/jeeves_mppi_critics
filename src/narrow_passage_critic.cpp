@@ -134,6 +134,23 @@ void NarrowPassageCritic::initialize()
   getParam(exit_distance_, "exit_distance", 0.4f);
   getParam(consider_footprint_, "consider_footprint", false);
   exit_hold_ = exit_distance_;
+  // Direction of travel (exit hold, straight or curved line). A robot that only drives forwards
+  // (bidirectional false) always travels forwards. With bidirectional, from the robot's heading
+  // against the path's direction, rad: below forwards_max_angle forwards, above
+  // reversing_min_angle reversing, in between across the path.
+  getParam(bidirectional_, "bidirectional", false);
+  getParam(forwards_max_angle_, "forwards_max_angle", 1.2217305f);
+  getParam(reversing_min_angle_, "reversing_min_angle", 1.9198622f);
+  if (!(forwards_max_angle_ > 0.0f && forwards_max_angle_ <= reversing_min_angle_ &&
+    reversing_min_angle_ < kPi))
+  {
+    RCLCPP_WARN(
+      logger_, "NarrowPassageCritic: need 0 < forwards_max_angle (%.3f) <= reversing_min_angle "
+      "(%.3f) < pi; using 1.222 and 1.920 (70 and 110 deg)", forwards_max_angle_,
+      reversing_min_angle_);
+    forwards_max_angle_ = 1.2217305f;
+    reversing_min_angle_ = 1.9198622f;
+  }
   // Lateral offset beyond which a point is off the line (worst heading, capped offset), m.
   getParam(zone_radius_, "zone_radius", 0.4f);
   // Heading error (rad) and lateral offset (m) not charged.
@@ -201,10 +218,11 @@ void NarrowPassageCritic::initialize()
   sub_thread_ = std::thread([exec = sub_exec_]() {exec->spin();});
   RCLCPP_INFO(
     logger_, "NarrowPassageCritic: passages from '%s', approach %.2f m, exit %.2f m%s, "
-    "weight %.1f, lateral %.1f, target repair in the local costmap%s%s",
+    "weight %.1f, lateral %.1f, target repair in the local costmap%s%s, %s",
     passages_topic_.c_str(), approach_distance_, exit_distance_,
     consider_footprint_ ? " over the footprint's trailing reach" : "", weight_, lateral_weight_,
-    zone_map_topic_.empty() ? "" : " and ", zone_map_topic_.c_str());
+    zone_map_topic_.empty() ? "" : " and ", zone_map_topic_.c_str(),
+    bidirectional_ ? "bidirectional (direction from the heading)" : "forwards only");
 }
 
 // Stops the private executor and waits for its thread, so no callback runs on a destroyed critic.
@@ -345,11 +363,17 @@ bool NarrowPassageCritic::updateTransform()
 }
 
 // The robot's heading against the path's direction at the closest path point (from its
-// neighbours: the planner's orientations are not reliable): within 70 deg forwards, beyond 110 deg
-// reversing, in between across. From the heading rather than the velocity, so it holds at
-// standstill; the band around 90 deg keeps it from flickering while the robot turns in place.
+// neighbours: the planner's orientations are not reliable): within forwards_max_angle forwards,
+// beyond reversing_min_angle reversing, in between across. From the heading rather than the
+// velocity, so it holds at standstill; the band around 90 deg keeps it from flickering while the
+// robot turns in place. Without bidirectional the robot always travels forwards.
 void NarrowPassageCritic::updateTravel(const CriticData & data)
 {
+  if (!bidirectional_) {
+    travel_dir_ = kForwards;
+    exit_hold_ = exitHold(travel_dir_);
+    return;
+  }
   travel_dir_ = kAcross;
   const auto & px = data.path.x;
   const auto & py = data.path.y;
@@ -359,8 +383,8 @@ void NarrowPassageCritic::updateTravel(const CriticData & data)
     const int i0 = std::max(0, c - 1), i1 = std::min(n - 1, c + 1);
     const float path_yaw = std::atan2(py(i1) - py(i0), px(i1) - px(i0));
     const float off = std::fabs(angleDiff(yawOf(data.state.pose.pose.orientation), path_yaw));
-    travel_dir_ = off < 70.0f * kPi / 180.0f ? kForwards :
-      (off > 110.0f * kPi / 180.0f ? kReversing : kAcross);
+    travel_dir_ = off < forwards_max_angle_ ? kForwards :
+      (off > reversing_min_angle_ ? kReversing : kAcross);
   }
   exit_hold_ = exitHold(travel_dir_);
 }

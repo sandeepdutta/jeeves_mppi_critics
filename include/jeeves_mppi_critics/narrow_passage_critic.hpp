@@ -155,7 +155,8 @@ protected:
   bool updateTransform();
 
   /**
-   * @brief Set travel_dir_ from the robot's heading against MPPI's path, and exit_hold_
+   * @brief Set travel_dir_ from the robot's heading against MPPI's path (always forwards unless
+   * bidirectional), and exit_hold_
    *
    * @param data [in] Critic data (robot pose and path, local costmap frame)
    */
@@ -235,6 +236,9 @@ protected:
   float exit_distance_{0.4f};  ///< Exit hold, m (the margin over the trailing reach with
                                ///< consider_footprint)
   bool consider_footprint_{false};  ///< Size the exit hold from the footprint and travel direction
+  float forwards_max_angle_{1.2217305f};  ///< Heading off the path below which travel is forwards
+  float reversing_min_angle_{1.9198622f};  ///< Heading off the path above which it is reversing
+  bool bidirectional_{false};  ///< Drives both ways: direction from the heading; else forwards
   float zone_radius_{0.4f};  ///< Lateral offset beyond which a point is off the line, m
   float heading_tolerance_{0.05f};  ///< Heading error not charged, rad
   float lateral_tolerance_{0.02f};  ///< Lateral offset not charged, m

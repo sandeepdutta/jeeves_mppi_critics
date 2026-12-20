@@ -25,8 +25,8 @@ namespace
 {
 /**
  * @brief Signed difference of two angles, wrapped to [-pi, pi)
- * @param[in] a Angle, rad
- * @param[in] b Angle, rad
+ * @param a [in] Angle, rad
+ * @param b [in] Angle, rad
  * @return a - b wrapped to [-pi, pi), rad
  */
 float angleDiff(float a, float b)

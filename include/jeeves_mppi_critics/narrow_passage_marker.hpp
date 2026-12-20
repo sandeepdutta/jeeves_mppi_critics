@@ -35,32 +35,59 @@ namespace jeeves_mppi_critics
 /**
  * @class jeeves_mppi_critics::NarrowPassageMarker
  * @brief Smoother plugin that leaves the path unchanged and marks its narrow passages: finds them
- * in the zone map (NarrowPassageFinder) and publishes them as NarrowPassages for
- * NarrowPassageCritic, plus RViz markers (also read by ApproachSpeedCritic's narrow zones).
+ * in the zone map (NarrowPassageFinder) and publishes them as NarrowPassages, plus RViz markers.
  *
- * Run it with a SmoothPath BT node right after ComputePathToPose. The passages are recomputed for
- * each new path and again for every new zone map (with the last path), so a passage appears as
- * soon as the map shows both of its sides.
+ * The passages are recomputed for each new path and again for every new zone map (with the last
+ * path), so a passage appears as soon as the map shows both of its sides.
  */
 class NarrowPassageMarker : public nav2_core::Smoother
 {
 public:
+  /**
+   * @brief A constructor for jeeves_mppi_critics::NarrowPassageMarker
+   */
   NarrowPassageMarker() = default;
+
+  /**
+   * @brief A destructor for jeeves_mppi_critics::NarrowPassageMarker
+   */
   ~NarrowPassageMarker() override = default;
 
+  /**
+   * @brief Read the parameters, create the publishers and subscribe to the zone map and footprint
+   *
+   * @param parent [in] Node of the smoother server
+   * @param name [in] Name of this plugin, the parameters' prefix
+   * @param tf [in] TF buffer, for the footprint
+   * @param costmap_sub [in] Unused (the zone map has its own subscription)
+   * @param footprint_sub [in] Unused (the footprint comes from footprint_topic)
+   */
   void configure(
     const rclcpp_lifecycle::LifecycleNode::WeakPtr & parent, std::string name,
     std::shared_ptr<tf2_ros::Buffer> tf,
     std::shared_ptr<nav2_costmap_2d::CostmapSubscriber> costmap_sub,
     std::shared_ptr<nav2_costmap_2d::FootprintSubscriber> footprint_sub) override;
+
+  /**
+   * @brief Method to cleanup resources.
+   */
   void cleanup() override;
+
+  /**
+   * @brief Method to activate the publishers.
+   */
   void activate() override;
+
+  /**
+   * @brief Method to deactivate the publishers.
+   */
   void deactivate() override;
 
   /**
    * @brief Mark the narrow passages of the path; the path itself is not changed
    *
-   * @param path [in] Global path (must be in the zone map's frame for passages to be found)
+   * @param path [in,out] Global path, returned unchanged (must be in the zone map's frame for
+   * passages to be found)
    * @param max_time [in] Unused (finding the passages takes milliseconds)
    * @return Always true, so the BT carries on
    */

@@ -1,11 +1,15 @@
 # Additional MPPI critics for Nav2
 
-Four critic plugins for the [Nav2 MPPI controller](https://github.com/ros-navigation/navigation2/tree/main/nav2_mppi_controller),
-and a smoother plugin that marks the narrow passages of the global plan for one of them.
-They target behaviors the stock critics leave open: driving through narrow passages,
-keeping the heading along the path in either direction of travel, slowing down where speed
-causes trouble, and damping the heading oscillation caused by the delay between a turn command
-and the robot's response.
+A smoother plugin that marks the narrow passages of the global plan, and four critic plugins for
+the [Nav2 MPPI controller](https://github.com/ros-navigation/navigation2/tree/main/nav2_mppi_controller),
+one of which drives through those passages. They target behaviors the stock critics leave open:
+driving through narrow passages, keeping the heading along the path in either direction of
+travel, slowing down where speed causes trouble, and damping the heading oscillation caused by
+the delay between a turn command and the robot's response.
+
+| Smoother plugin | What it does | Documentation |
+|---|---|---|
+| `NarrowPassageMarker` | Leaves the path unchanged; finds its passages narrower than a threshold in a persistent map and publishes them (`jeeves_mppi_critics/NarrowPassages`, plus RViz markers) for `NarrowPassageCritic` and `ApproachSpeedCritic`. Run it with a `SmoothPath` BT node after the planner. | [docs/narrow_passage_marker.md](docs/narrow_passage_marker.md) |
 
 | Critic | What it does | Documentation |
 |---|---|---|
@@ -13,10 +17,6 @@ and the robot's response.
 | `PathHeadingCritic` | Penalizes the heading difference to the path's local direction at each trajectory point, in either direction of travel, so a turn starts as the path bends rather than after the robot has passed the corner. | [docs/path_heading_critic.md](docs/path_heading_critic.md) |
 | `ApproachSpeedCritic` | Builds a speed limit along the path (ahead of the goal, of sharp turns, of narrow passages, and while the heading is far off the path ahead) and penalizes trajectory speed above it. | [docs/approach_speed_critic.md](docs/approach_speed_critic.md) |
 | `HeadingDampingCritic` | Predicts the rotation still to come from recent turn commands (dead time and first-order lag) and penalizes turning that takes the predicted heading further from the path direction. | [docs/heading_damping_critic.md](docs/heading_damping_critic.md) |
-
-| Smoother plugin | What it does | Documentation |
-|---|---|---|
-| `NarrowPassageMarker` | Leaves the path unchanged; finds its passages narrower than a threshold in a persistent map and publishes them (`jeeves_mppi_critics/NarrowPassages`, plus RViz markers) for `NarrowPassageCritic` and `ApproachSpeedCritic`. Run it with a `SmoothPath` BT node after the planner. | [docs/narrow_passage_marker.md](docs/narrow_passage_marker.md) |
 
 The package also defines the messages `NarrowPassage` and `NarrowPassages` (`msg/`).
 
@@ -38,9 +38,23 @@ colcon build --packages-select jeeves_mppi_critics
 The library is built with the same xtensor / xsimd definitions and compiler flags as
 `nav2_mppi_controller`, so the xtensor types in `CriticData` have the same layout on both sides.
 
-## Using the critics
+## Using the plugins
 
-The plugins are registered with `nav2_mppi_controller` (see [critics.xml](critics.xml)) under the
+`NarrowPassageMarker` is registered with `nav2_core` (see [smoothers.xml](smoothers.xml)) as
+`jeeves_mppi_critics::NarrowPassageMarker` and goes into the smoother server's
+`smoother_plugins`, with a `SmoothPath` node right after the planner in the behaviour tree (see its
+page). `NarrowPassageCritic` gets its passages from it, so set the marker up first:
+
+```yaml
+smoother_server:
+  ros__parameters:
+    smoother_plugins: ["simple_smoother", "narrow_passage_marker"]
+    narrow_passage_marker:
+      plugin: "jeeves_mppi_critics::NarrowPassageMarker"
+      # ... see docs/narrow_passage_marker.md
+```
+
+The critics are registered with `nav2_mppi_controller` (see [critics.xml](critics.xml)) under the
 `mppi::critics` namespace, so they are added to the controller's `critics` list by name, like
 the stock critics:
 
@@ -57,10 +71,6 @@ controller_server:
         enabled: true
         # ... see docs/narrow_passage_critic.md
 ```
-
-`NarrowPassageMarker` is registered with `nav2_core` (see [smoothers.xml](smoothers.xml)) as
-`jeeves_mppi_critics::NarrowPassageMarker` and goes into the smoother server's
-`smoother_plugins`; see its page for the behaviour tree part.
 
 Each plugin's page lists its parameters with their defaults and an example configuration.
 

@@ -51,8 +51,8 @@ class PathHeadingCriticTest : public PathHeadingCritic
 public:
   /**
    * @brief Set the members on_configure() would set, then initialize the critic
-   * @param[in] node Node the parameters are read from
-   * @param[in] ph Parameters handler of that node
+   * @param node [in] Node the parameters are read from
+   * @param ph [in] Parameters handler of that node
    */
   void setup(rclcpp_lifecycle::LifecycleNode::SharedPtr node, ParametersHandler * ph)
   {

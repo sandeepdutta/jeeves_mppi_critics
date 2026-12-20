@@ -1,21 +1,16 @@
 # Narrow Passage Marker
 
 `jeeves_mppi_critics::NarrowPassageMarker` is a Nav2 smoother plugin (`nav2_core::Smoother`) that
-finds the narrow passages of a global plan and publishes them for
-[`NarrowPassageCritic`](narrow_passage_critic.md). It does not change the path: `smooth()` returns
-it unchanged and always succeeds.
+finds the stretches of a global plan narrower than `narrow_width` in an occupancy grid and
+publishes them as `jeeves_mppi_critics/NarrowPassages`, with RViz markers. For each passage it
+gives a line through it, its entry and exit axes, its narrowest width, the plan before it as a
+lead-in and, optionally, a curved line with the footprint's clearance along both lines. The
+passages are computed again for every new map.
 
-The two used to be one critic. Finding the passages is a property of the plan and the map, done
-once per plan; scoring trajectories against them is MPPI's job, done every control cycle. Splitting
-them puts each where it belongs:
+It does not change the path: `smooth()` returns it unchanged and always succeeds.
 
-| Part | Where it runs | What it does |
-|---|---|---|
-| `NarrowPassageMarker` | `smoother_server`, called by a `SmoothPath` BT node after `ComputePathToPose` | Finds the passages of the plan in the zone map, publishes `jeeves_mppi_critics/NarrowPassages` and RViz markers |
-| `NarrowPassageCritic` | `controller_server` (MPPI) | Turns the nearest passage into a weighted target line every cycle, keeps it off walls, scores the trajectories |
-
-The passage finding itself is the class `NarrowPassageFinder` (no ROS), shared by the plugin and
-the offline `narrow_passage_tool`.
+The passage finding is the class `NarrowPassageFinder` (no ROS), which the offline
+`narrow_passage_tool` also runs.
 
 ## Inputs
 
@@ -37,8 +32,8 @@ frame (usually `map`). A plan in another frame gets an empty passage list (with 
 
 ## When the passages are computed
 
-- **For every new plan:** the `SmoothPath` BT node right after `ComputePathToPose` calls
-  `smooth()`. The plan is stored.
+- **For every new plan:** the `SmoothPath` BT node right after `ComputePathToPose` (or
+  `ComputePathThroughPoses`) calls `smooth()`. The plan is stored.
 - **For every new zone map:** the passages of the stored plan are computed again in the new map, so
   a passage appears as soon as the map shows both of its sides, without waiting for a replan.
 
@@ -67,28 +62,65 @@ empty list means the plan has no passage (or there is no map yet). The markers f
 
 ```mermaid
 flowchart TD
-  A["New plan (SmoothPath) or new zone map"] --> B{"Plan in the zone map frame?"}
-  B -->|no| X["Publish an empty list"]
-  B -->|yes| C["Each plan point: direction from its neighbours"]
-  C --> D["Probe the zone map left and right, up to max_probe"]
-  D --> E["Width = left + right, one side without a wall means not narrow"]
-  E --> F{"Width below narrow_width?"}
-  F -->|yes| G["Mark the point narrow"]
-  F -->|no| H["Not narrow"]
-  G --> I["Group consecutive narrow points into runs"]
+  subgraph entry["narrow_passage_marker.cpp: smooth() / zoneMapCallback()"]
+    A["New plan (SmoothPath) or new zone map"]
+  end
+  subgraph upd["narrow_passage_marker.cpp: update()"]
+    B{"Plan in the zone map frame?"}
+    X["Empty list"]
+    FP["Latest footprint: footprint()"]
+    S["Publish NarrowPassages"]
+    LG["New plan only: one log line listing its passages"]
+  end
+  subgraph fnd["narrow_passage_finder.cpp: find()"]
+    C["Each plan point: direction from its neighbours"]
+    D["Probe the zone map left and right, up to max_probe: probeMap()"]
+    E["Width = left + right, one side without a wall means not narrow"]
+    F{"Width below narrow_width?"}
+    G["Mark the point narrow"]
+    H["Not narrow"]
+    I["Group consecutive narrow points into runs"]
+    J{"Run has at least min_narrow_points points?"}
+    K["Discard the run"]
+  end
+  subgraph mk["narrow_passage_finder.cpp: makePassage()"]
+    L["Passage: points, narrowest width, entry and exit axes"]
+    M{"passage_centering above 0?"}
+    N["Shift the stretch towards the middle of its common free corridor"]
+    O["Keep the plan's points"]
+    P["Keep the plan before the entry, up to approach_distance, for the lead-in: localDirection()"]
+    Q{"curved_passages?"}
+  end
+  subgraph crv["narrow_passage_finder.cpp: curvePassage()"]
+    R["Curved line and its exit; exit length from exitHold()"]
+    R2["Clearances of both lines, forwards and reversing: footprintClearance()"]
+  end
+  subgraph pm["narrow_passage_marker.cpp: publishMarkers()"]
+    T["Publish the markers"]
+  end
+  A --> B
+  B -->|no| X
+  B -->|yes| FP
+  FP --> C
+  C --> D --> E --> F
+  F -->|yes| G
+  F -->|no| H
+  G --> I
   H --> I
-  I --> J{"Run has at least min_narrow_points points?"}
-  J -->|no| K["Discard the run"]
-  J -->|yes| L["Passage: points, narrowest width, entry and exit axes"]
-  L --> M{"passage_centering above 0?"}
-  M -->|yes| N["Shift the stretch towards the middle of its common free corridor"]
-  M -->|no| O["Keep the plan's points"]
-  N --> P["Keep the plan before the entry, up to approach_distance, for the lead-in"]
+  I --> J
+  J -->|no| K
+  J -->|yes| L
+  L --> M
+  M -->|yes| N
+  M -->|no| O
+  N --> P
   O --> P
-  P --> Q{"curved_passages?"}
-  Q -->|yes| R["Curved line, its exit, footprint clearances of both lines"]
-  Q -->|no| S["Publish NarrowPassages and markers"]
-  R --> S
+  P --> Q
+  Q -->|yes| R --> R2 --> S
+  Q -->|no| S
+  X --> S
+  S --> T
+  T --> LG
 ```
 
 ### Curved line
@@ -204,9 +236,7 @@ child that keeps running.
 
 `narrow_passage_tool MAP.txt PLAN.txt [PLAN.txt ...] [param=value ...]` (installed in
 `lib/jeeves_mppi_critics`) runs `NarrowPassageFinder` on text files and prints every number of every
-passage; the source's header comment describes the formats and parameters. When the finder was
-split out of the critic (2026-12-19) its output was byte-identical to the critic's own on 75 recorded
-plans (89 passages).
+passage; the source's header comment describes the formats and parameters.
 
 ## Limitations
 
