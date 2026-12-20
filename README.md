@@ -1,6 +1,7 @@
 # Additional MPPI critics for Nav2
 
-Four critic plugins for the [Nav2 MPPI controller](https://github.com/ros-navigation/navigation2/tree/main/nav2_mppi_controller).
+Four critic plugins for the [Nav2 MPPI controller](https://github.com/ros-navigation/navigation2/tree/main/nav2_mppi_controller),
+and a smoother plugin that marks the narrow passages of the global plan for one of them.
 They target behaviors the stock critics leave open: driving through narrow passages,
 keeping the heading along the path in either direction of travel, slowing down where speed
 causes trouble, and damping the heading oscillation caused by the delay between a turn command
@@ -8,10 +9,16 @@ and the robot's response.
 
 | Critic | What it does | Documentation |
 |---|---|---|
-| `NarrowPassageCritic` | Finds passages narrower than a threshold on the global plan (or in the local costmap) and, from before the entry until the robot's rear is clear of the exit, penalizes heading and lateral offset from a target line through the passage. | [docs/narrow_passage_critic.md](docs/narrow_passage_critic.md) |
+| `NarrowPassageCritic` | Takes the narrow passages of the global plan (from `NarrowPassageMarker`) and, from before the entry until the robot's rear is clear of the exit, penalizes heading and lateral offset from a target line through the passage. | [docs/narrow_passage_critic.md](docs/narrow_passage_critic.md) |
 | `PathHeadingCritic` | Penalizes the heading difference to the path's local direction at each trajectory point, in either direction of travel, so a turn starts as the path bends rather than after the robot has passed the corner. | [docs/path_heading_critic.md](docs/path_heading_critic.md) |
 | `ApproachSpeedCritic` | Builds a speed limit along the path (ahead of the goal, of sharp turns, of narrow passages, and while the heading is far off the path ahead) and penalizes trajectory speed above it. | [docs/approach_speed_critic.md](docs/approach_speed_critic.md) |
 | `HeadingDampingCritic` | Predicts the rotation still to come from recent turn commands (dead time and first-order lag) and penalizes turning that takes the predicted heading further from the path direction. | [docs/heading_damping_critic.md](docs/heading_damping_critic.md) |
+
+| Smoother plugin | What it does | Documentation |
+|---|---|---|
+| `NarrowPassageMarker` | Leaves the path unchanged; finds its passages narrower than a threshold in a persistent map and publishes them (`jeeves_mppi_critics/NarrowPassages`, plus RViz markers) for `NarrowPassageCritic` and `ApproachSpeedCritic`. Run it with a `SmoothPath` BT node after the planner. | [docs/narrow_passage_marker.md](docs/narrow_passage_marker.md) |
+
+The package also defines the messages `NarrowPassage` and `NarrowPassages` (`msg/`).
 
 None of the critics has a forward bias: all of them treat both directions of travel alike, so
 they can be used with robots that drive forwards and backwards.
@@ -51,7 +58,11 @@ controller_server:
         # ... see docs/narrow_passage_critic.md
 ```
 
-Each critic's page lists its parameters with their defaults and an example configuration.
+`NarrowPassageMarker` is registered with `nav2_core` (see [smoothers.xml](smoothers.xml)) as
+`jeeves_mppi_critics::NarrowPassageMarker` and goes into the smoother server's
+`smoother_plugins`; see its page for the behaviour tree part.
+
+Each plugin's page lists its parameters with their defaults and an example configuration.
 
 ## Offline test harnesses
 
@@ -61,10 +72,13 @@ overridden on the command line as `name=value`.
 
 | Program | Critic | Input |
 |---|---|---|
-| `critic_test` | `NarrowPassageCritic` | a snapshot of the local costmap, plan and robot pose (format in the source); optional zone map |
+| `critic_test` | `NarrowPassageCritic` | a snapshot of the local costmap, plan and robot pose (format in the source); optional zone map; the passages are found with `NarrowPassageFinder` |
 | `heading_test` | `PathHeadingCritic` | a snapshot, as above |
 | `speed_test` | `ApproachSpeedCritic` | a snapshot, as above |
 | `damping_test` | `HeadingDampingCritic` | synthetic cases (straight path and a bend, with a history of turn commands) |
+
+`narrow_passage_tool` (installed in `lib/jeeves_mppi_critics`) runs `NarrowPassageMarker`'s
+passage finding alone on a text map and plans and prints every passage.
 
 ## Linting
 

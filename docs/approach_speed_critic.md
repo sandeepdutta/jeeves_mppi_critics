@@ -199,7 +199,7 @@ All parameters are read under the critic's namespace, e.g. `FollowPath.ApproachS
 | `narrow_speed` | double | `0.12` | Speed limit in a narrow passage, m/s. |
 | `narrow_decel` | double | `0.1` | Deceleration of the braking curve before a narrow passage, m/s^2. |
 | `narrow_margin` | double | `0.36` | Path distance either side of a narrow point the limit holds for, m: the longer overhang of the footprint from the robot's origin. |
-| `narrow_zones_topic` | string | `""` | `visualization_msgs/MarkerArray` topic whose `lead_in` and `passage` line strips are the narrow zones instead of costmap probing (e.g. NarrowPassageCritic's `/narrow_passage_critic/passages` with `publish_markers`): `narrow_speed` over lead-ins and passages, held `narrow_margin` after each passage. Costmap probing until markers arrive or when their frame cannot be transformed. `""` = probing only. |
+| `narrow_zones_topic` | string | `""` | `visualization_msgs/MarkerArray` topic whose `lead_in` and `passage` line strips are the narrow zones instead of costmap probing (e.g. NarrowPassageMarker's `/narrow_passages/markers` with `publish_markers`): `narrow_speed` over lead-ins and passages, held `narrow_margin` after each passage. Costmap probing until markers arrive or when their frame cannot be transformed. `""` = probing only. |
 | `narrow_zone_match` | double | `0.2` | With `narrow_zones_topic`: a path point within this distance of a zone line is in the zone, m. |
 | `heading_enabled` | bool | `true` | Limit the speed of trajectory points whose heading is far off the path ahead. |
 | `heading_lookahead` | double | `0.5` | Path distance ahead whose direction the trajectory heading is compared to, m. |

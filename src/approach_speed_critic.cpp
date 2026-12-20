@@ -83,8 +83,8 @@ void ApproachSpeedCritic::initialize()
   getParam(narrow_margin_, "narrow_margin", 0.36f);       // m
   // Narrow zones from markers (option, "" = off): a visualization_msgs/MarkerArray topic whose
   // LINE_STRIP markers in namespace "lead_in" (the approach) and "passage" (the narrow stretch)
-  // mark where the robot is to go slowly, e.g. NarrowPassageCritic's
-  // /narrow_passage_critic/passages (publish_markers). The costmap probing above treats every
+  // mark where the robot is to go slowly, e.g. NarrowPassageMarker's
+  // /narrow_passages/markers (publish_markers). The costmap probing above treats every
   // gap under narrow_width alike, so a long corridor a little under it is driven at
   // narrow_speed throughout; the markers follow the passages another critic actually treats as
   // narrow, and their lead-ins start the slow zone early. With markers: narrow_speed over the

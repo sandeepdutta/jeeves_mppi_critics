@@ -1,0 +1,7 @@
+<class_libraries>
+  <library path="jeeves_narrow_passage_marker">
+    <class type="jeeves_mppi_critics::NarrowPassageMarker" base_class_type="nav2_core::Smoother">
+      <description>Leaves the path unchanged and marks its narrow passages (NarrowPassages message and RViz markers) for NarrowPassageCritic</description>
+    </class>
+  </library>
+</class_libraries>

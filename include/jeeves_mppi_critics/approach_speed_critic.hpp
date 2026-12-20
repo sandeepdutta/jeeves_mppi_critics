@@ -55,7 +55,7 @@ namespace mppi::critics
  *   - narrow passages (narrow_enabled): where the costmap's lethal-to-lethal width across the
  *     path is below narrow_width, the limit is narrow_speed, held narrow_margin of path either
  *     side, with a braking curve (narrow_decel) before it. With narrow_zones_topic, the narrow
- *     zones come instead from another node's passage markers (e.g. NarrowPassageCritic's lead-in
+ *     zones come instead from another node's passage markers (e.g. NarrowPassageMarker's lead-in
  *     and passage lines): narrow_speed over the lead-ins and passages, held narrow_margin after
  *     each passage, with the same braking curve before.
  *   - heading gap (heading_enabled): evaluated per trajectory point. Where the trajectory's

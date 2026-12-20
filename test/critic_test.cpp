@@ -17,18 +17,22 @@
 // constant (vx, wz) trajectories like MPPI's, marks the ones whose footprint hits a lethal cell,
 // scores all of them with the critic, and prints how the collision-free ones rank.
 //
-//   critic_test SNAPSHOT.txt [param=value ...]     e.g. narrow_width=0.8 costmap_centering=0.5
+//   critic_test SNAPSHOT.txt [param=value ...]     e.g. cost_weight=60.0 marker.narrow_width=0.8
 //
 // SNAPSHOT.txt (whitespace separated): "W H res ox oy", the W*H costmap cells as OccupancyGrid
 // values (row by row), the robot pose "x y yaw", then "N" and N path points "x y".
-// param=value overrides a critic parameter: true / false is a bool, a value with a '.' a double,
-// anything else an int.
+// param=value overrides a critic parameter; marker.param=value a NarrowPassageMarker (finder)
+// parameter (narrow_width, max_probe, min_narrow_points, approach_distance, passage_centering,
+// curved_passages, curve_window, clearance_search). true / false is a bool, a value with a '.' a
+// double, anything else an int.
+//
+// The passages are found in the snapshot's path with NarrowPassageFinder, as NarrowPassageMarker
+// does on the robot: in the zone map (CRITIC_TEST_MAP, the path moved into its frame) or else in
+// the snapshot's costmap itself.
 //
 // Environment variables:
-//   CRITIC_TEST_MAP=map.txt   also gives the critic a zone map: "W H res ox oy", the W*H cells,
-//                             then the costmap frame -> map transform "x y yaw".
-//   CRITIC_TEST_GLOBAL=1      (with CRITIC_TEST_MAP) also gives it the snapshot's path as the
-//                             global plan, for global-plan mode.
+//   CRITIC_TEST_MAP=map.txt   zone map: "W H res ox oy", the W*H cells, then the costmap frame ->
+//                             map transform "x y yaw".
 //   CRITIC_TEST_TRAJ, _OUT    score given trajectories instead of the fan (see below).
 //   CRITIC_TEST_ZONE=1        print the target line with each point's clearance.
 //   CRITIC_TEST_VX=v          also list every rollout at forward speed v.
@@ -48,6 +52,7 @@
 #include <cstdlib>
 
 #include "jeeves_mppi_critics/narrow_passage_critic.hpp"
+#include "jeeves_mppi_critics/narrow_passage_finder.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/costmap_2d.hpp"
 #include "rclcpp_lifecycle/lifecycle_node.hpp"
@@ -87,7 +92,8 @@ public:
   using NarrowPassageCritic::exit_hold_;
   using NarrowPassageCritic::setZoneMap;
   using NarrowPassageCritic::setZoneTransform;
-  using NarrowPassageCritic::setGlobalPlan;
+  using NarrowPassageCritic::setPassages;
+  using NarrowPassageCritic::exitHold;
   size_t zoneSize() const {return zone_.size();}
   float minWidth() const {return min_width_;}
   int repaired() const {return repaired_;}
@@ -102,11 +108,38 @@ int main(int argc, char ** argv)
     return 1;
   }
   std::vector<rclcpp::Parameter> overrides;
+  jeeves_mppi_critics::NarrowPassageFinder finder;
   for (int i = 2; i < argc; ++i) {
     std::string a = argv[i];
     const auto eq = a.find('=');
-    const std::string key = "FollowPath.NarrowPassageCritic." + a.substr(0, eq);
     const std::string val = a.substr(eq + 1);
+    if (a.rfind("marker.", 0) == 0) {
+      const std::string k = a.substr(7, eq - 7);
+      auto & fp = finder.params;
+      const bool b = val == "true";
+      if (k == "narrow_width") {
+        fp.narrow_width = std::stof(val);
+      } else if (k == "max_probe") {
+        fp.max_probe = std::stof(val);
+      } else if (k == "min_narrow_points") {
+        fp.min_narrow_points = std::stoi(val);
+      } else if (k == "approach_distance") {
+        fp.approach_distance = std::stof(val);
+      } else if (k == "passage_centering") {
+        fp.passage_centering = std::stof(val);
+      } else if (k == "curved_passages") {
+        fp.curved_passages = b;
+      } else if (k == "curve_window") {
+        fp.curve_window = std::stof(val);
+      } else if (k == "clearance_search") {
+        fp.clearance_search = std::stof(val);
+      } else {
+        std::fprintf(stderr, "unknown marker parameter %s\n", k.c_str());
+        return 1;
+      }
+      continue;
+    }
+    const std::string key = "FollowPath.NarrowPassageCritic." + a.substr(0, eq);
     if (val == "true" || val == "false") {
       overrides.emplace_back(key, val == "true");
     } else if (val.find('.') != std::string::npos) {
@@ -156,38 +189,48 @@ int main(int argc, char ** argv)
     std::sscanf(fp, "%f %f %f", &critic.rear, &critic.front, &critic.half);
   }
   critic.setup(node, &ph, &costmap);
+  // The passages: the snapshot's path in the zone map (moved into its frame), or in the costmap.
+  auto zone = std::make_shared<nav_msgs::msg::OccupancyGrid>(grid);
+  zone->header.frame_id = "map";
+  float zx = 0.0f, zy = 0.0f, zyaw = 0.0f;
   if (const char * map_file = std::getenv("CRITIC_TEST_MAP")) {
     std::ifstream mf(map_file);
-    auto m = std::make_shared<nav_msgs::msg::OccupancyGrid>();
-    mf >> m->info.width >> m->info.height >> m->info.resolution >> m->info.origin.position.x >>
-    m->info.origin.position.y;
-    m->header.frame_id = "map";
-    m->data.resize(m->info.width * m->info.height);
-    for (auto & v : m->data) {
+    zone = std::make_shared<nav_msgs::msg::OccupancyGrid>();
+    mf >> zone->info.width >> zone->info.height >> zone->info.resolution >>
+    zone->info.origin.position.x >> zone->info.origin.position.y;
+    zone->header.frame_id = "map";
+    zone->data.resize(zone->info.width * zone->info.height);
+    for (auto & v : zone->data) {
       int c;
       mf >> c;
       v = static_cast<int8_t>(c);
     }
-    float zx, zy, zyaw;
     mf >> zx >> zy >> zyaw;
-    critic.setZoneMap(m);
-    critic.setZoneTransform(zx, zy, zyaw);
-    // CRITIC_TEST_GLOBAL: also give the critic the snapshot's path as the global plan, moved into
-    // the map frame with the same costmap frame -> map transform.
-    if (std::getenv("CRITIC_TEST_GLOBAL")) {
-      auto plan = std::make_shared<nav_msgs::msg::Path>();
-      plan->header.frame_id = "map";
-      const float c = std::cos(zyaw), s = std::sin(zyaw);
-      for (int i = 0; i < n; ++i) {
-        geometry_msgs::msg::PoseStamped ps;
-        ps.pose.position.x = c * path.x(i) - s * path.y(i) + zx;
-        ps.pose.position.y = s * path.x(i) + c * path.y(i) + zy;
-        plan->poses.push_back(ps);
-      }
-      critic.setGlobalPlan(plan);
+    critic.setZoneMap(zone);
+    std::fprintf(stderr, "zone map %ux%u, odom -> map (%.3f, %.3f, %.2f deg)\n", zone->info.width,
+      zone->info.height, zx, zy, zyaw * 180.0 / M_PI);
+  }
+  critic.setZoneTransform(zx, zy, zyaw);
+  {
+    nav_msgs::msg::Path plan;
+    plan.header.frame_id = "map";
+    const float c = std::cos(zyaw), s = std::sin(zyaw);
+    for (int i = 0; i < n; ++i) {
+      geometry_msgs::msg::PoseStamped ps;
+      ps.pose.position.x = c * path.x(i) - s * path.y(i) + zx;
+      ps.pose.position.y = s * path.x(i) + c * path.y(i) + zy;
+      plan.poses.push_back(ps);
     }
-    std::fprintf(stderr, "zone map %ux%u, odom -> map (%.3f, %.3f, %.2f deg)\n", m->info.width,
-      m->info.height, zx, zy, zyaw * 180.0 / M_PI);
+    // The exit hold the curved line's exit is built for: as the critic's (declared by it).
+    finder.params.exit_distance = static_cast<float>(
+      node->get_parameter("FollowPath.NarrowPassageCritic.exit_distance").as_double());
+    finder.params.consider_footprint =
+      node->get_parameter("FollowPath.NarrowPassageCritic.consider_footprint").as_bool();
+    auto passages = std::make_shared<jeeves_mppi_critics::msg::NarrowPassages>();
+    passages->header.frame_id = "map";
+    passages->passages = finder.find(plan, *zone, critic.robotFootprint());
+    critic.setPassages(passages);
+    std::fprintf(stderr, "%zu passage(s) on the path\n", passages->passages.size());
   }
 
   // CRITIC_TEST_TRAJ=in.txt CRITIC_TEST_OUT=out.txt: score given trajectories instead of the fan

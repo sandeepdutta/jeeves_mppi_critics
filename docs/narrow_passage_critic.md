@@ -3,7 +3,9 @@
 `mppi::critics::NarrowPassageCritic` is a critic for the Nav2 MPPI controller
 (`nav2_mppi_controller`). It keeps the robot on a target line through narrow passages (doorways,
 gaps between furniture, tight corridors) and its heading along that line, from before the passage
-until the robot's body has left it. Away from narrow passages it adds no cost.
+until the robot's body has left it. Away from narrow passages it adds no cost. The passages
+themselves are found by the [`NarrowPassageMarker`](narrow_passage_marker.md) smoother plugin in
+the same package.
 
 ## The problem
 
@@ -38,8 +40,8 @@ Use it when:
   centre, and has to pass gaps only a little wider than itself;
 - the robot stalls, oscillates or backs out at doorways with the stock critics, even though the
   global path through the doorway is collision free;
-- (global-plan mode) a map in a fixed frame is available that shows both sides of the passages,
-  for example the static map or a persistent mapping layer;
+- a map in a fixed frame is available that shows both sides of the passages, for example the
+  static map or a persistent mapping layer (the marker finds the passages in it);
 - the global plan is checked against the real footprint, or can be (see
   [Dependency on the global planner](#dependency-on-the-global-planner)).
 
@@ -47,7 +49,7 @@ It is of little use when:
 
 - the robot is round with `base_link` at its centre: it can turn in place inside the passage, and
   `CostCritic` plus the path critics are enough;
-- the passages are much wider than the robot (raise `narrow_width` and the critic is active
+- the passages are much wider than the robot (raise the marker's `narrow_width` and the critic is active
   almost everywhere, which only stiffens path following);
 - the controller must be free to leave the path through a passage to avoid dynamic obstacles:
   inside a passage this critic deliberately dominates the path critics.
@@ -73,76 +75,42 @@ projection. The line consists of
   `base_link` in the current direction of travel plus `exit_distance` (see
   [Exit hold](#exit-hold)).
 
-A stretch of path is *narrow* where its free width, measured from lethal cell to lethal cell
-perpendicular to the path, is below `narrow_width`, for at least `min_narrow_points` consecutive
-path points. Only lethal cells count as walls (not inflation and not unknown space), so the width
-does not depend on the inflation settings.
+### Where the passages come from
 
-The target line comes from one of two sources.
+The passages come from the [`NarrowPassageMarker`](narrow_passage_marker.md) smoother plugin, in
+this package. A `SmoothPath` node right after `ComputePathToPose` in the behaviour tree has it find
+the narrow stretches of each new plan in a persistent occupancy grid (the *zone map*), and again
+for every new zone map; it publishes them as `jeeves_mppi_critics/NarrowPassages` on
+`passages_topic` (each with its straight line, entry and exit axes, narrowest width, the plan before
+it for the lead-in and, with its `curved_passages`, a curved line with the footprint clearances of
+both). See its doc for how they are found.
 
-### Global-plan mode (zone map + global plan)
+The critic only subscribes to them. Without passages (no plan marked yet, or a plan without narrow
+stretches) it adds no cost. So that a missing marker does not go unnoticed, the critic checks while
+it scores and warns at most every 30 s:
 
-Enabled when both `zone_map_topic` and `global_plan_topic` are set. The critic then works with
-three inputs:
+- **Nothing publishes `passages_topic`:** `NarrowPassageMarker` is not loaded (not in the smoother
+  server's `smoother_plugins`, or the smoother server is not running).
+- **Published, but no message after `marker_timeout` of path following:** the marker is loaded but
+  never called; the behaviour tree has no `SmoothPath` with its `smoother_id`. The marker publishes
+  for every plan, also an empty list, so a plan without passages does not count as missing.
+
+The first message received is logged once (`receiving passages on ...`). Until 2026-12-19 the critic found the passages itself, and also searched
+the local costmap along MPPI's path every cycle when none was near; that local search was removed
+with the split.
+
+The critic's inputs:
 
 | Input | Where it comes from | What the critic uses it for |
 |---|---|---|
-| **Zone map** (`zone_map_topic`) | Any `nav_msgs/OccupancyGrid` in a fixed frame that another node publishes, for example the map server's `/map`, a SLAM map, or the output of a persistent mapping layer | Finding the passages along the plan (wall-to-wall widths) and, with `passage_centering`, the middle of each passage |
-| **Global plan** (`global_plan_topic`) | The planner server's `plan` topic (`nav_msgs/Path`) | Where the robot is going: the points whose widths are measured, and the shape of the lead-in |
-| **Local costmap** | MPPI's own costmap | Moving target points off walls the sensors see now (target repair), and the fallback mode when global-plan mode does not apply |
+| **Passages** (`passages_topic`) | `NarrowPassageMarker` | The target lines |
+| **Local costmap** | MPPI's own costmap | Moving target points off walls the sensors see now (target repair) |
+| **Zone map** (`zone_map_topic`, optional) | The same occupancy grid the marker uses | Its lethal cells also count as walls for the target repair |
 
-**The critic does not build or modify the zone map.** It subscribes to the topic, keeps the
-latest message, and only reads it. The zone map can be the same map the global planner uses, but
-it does not have to be. What matters is that it holds both sides of each passage. The local
-costmap only holds what the sensors see now: on a crooked approach a jamb can be out of the
-cameras' view, so the passage would be detected only when the robot is almost in it. A map that
-keeps both sides lets the critic find the passage as soon as the plan is known.
+The passages' frame (the zone map's, usually `map`) is moved into the local costmap's frame every
+cycle with TF.
 
-**The plan must be in the zone map's frame.** The critic does not transform the plan: it measures
-widths by stepping sideways from each plan point directly in the zone map's grid, so both have to
-share one frame (usually `map`). Only the result, the target line, is transformed into the local
-costmap's frame each cycle, using TF.
-
-Passages are found **once per plan** (and again when a new zone map arrives), in the zone map only:
-
-1. For each plan point: the direction from its neighbours (plan orientations are not used) and
-   the free distance to the left and to the right, up to `max_probe`, in the zone map. A cell is a
-   wall from occupancy `zone_map_lethal` up.
-2. Width = left + right. A point is narrow where the width is below `narrow_width`; a point with
-   no wall within `max_probe` on one side is never narrow.
-3. Each run of at least `min_narrow_points` narrow points becomes a passage: its points, its
-   narrowest width, and its entry and exit axes (the mean direction over its first and last 0.2 m).
-4. With `passage_centering` > 0, the stretch moves towards the middle of the corridor that is free
-   along the **whole** stretch at once (the free intervals across it, intersected), measured
-   across the stretch's mean axis. At 1 the stretch becomes a straight line along that axis
-   through the middle. Per-point middles would follow every cell step of the map's walls.
-5. The plan before the entry, up to `approach_distance` along it, is kept with a smoothed
-   direction (over +-0.15 m) for the lead-in.
-6. With `curved_passages`, a curved line and its exit are built next to the straight one and both
-   are checked with the footprint (see [Curved passages](#curved-passages)).
-
-```mermaid
-flowchart TD
-  A["New global plan or new zone map"] --> B{"Plan in the zone map frame?"}
-  B -->|no| X["Global-plan mode skipped this cycle"]
-  B -->|yes| C["Each plan point: direction from its neighbours"]
-  C --> D["Probe the zone map left and right, up to max_probe"]
-  D --> E["Width = left + right, one side without a wall means not narrow"]
-  E --> F{"Width below narrow_width?"}
-  F -->|yes| G["Mark the point narrow"]
-  F -->|no| H["Not narrow"]
-  G --> I["Group consecutive narrow points into runs"]
-  H --> I
-  I --> J{"Run has at least min_narrow_points points?"}
-  J -->|no| K["Discard the run"]
-  J -->|yes| L["Passage: points, narrowest width, entry and exit axes"]
-  L --> M{"passage_centering above 0?"}
-  M -->|yes| N["Shift the stretch towards the middle of its common free corridor"]
-  M -->|no| O["Keep the plan's points"]
-  N --> P["Store the plan before the entry, up to approach_distance, for the lead-in"]
-  O --> P
-  P --> Q["Publish markers if enabled, log the passages of a new plan"]
-```
+### Target line
 
 **Every cycle**, each passage is turned into a target line in the local costmap's frame:
 
@@ -162,7 +130,7 @@ flowchart TD
   clearer one for the robot's direction of travel, the passage points are the curved line's and
   the exit follows its continuation along the plan instead.
 
-![Target line in global-plan mode. Top, with the defaults: the whole lead-in lies straight on the
+![Target line. Top, with the defaults: the whole lead-in lies straight on the
 passage's entry axis, off the plan where the plan bends before the entry. Bottom, with
 straight_lead_in shorter than approach_distance: the lead-in is straight for straight_lead_in,
 blends into the plan's points over lead_in_blend, and follows the plan beyond. The line's colour
@@ -170,7 +138,7 @@ is its weight, ramping from 0 at the far end of the lead-in to 1 at the entry, 1
 passage and the exit, and 0 at the last point; the arrows are the target
 headings.](images/narrow_passage_target_line.svg)
 
-*The target line in global-plan mode, computed with the critic's own formulas
+*The target line, computed with the critic's own formulas
 ([images/make_target_line_figure.py](images/make_target_line_figure.py)). Top: the defaults,
 where the whole lead-in lies straight on the entry axis. Bottom: a shorter `straight_lead_in`,
 where the lead-in blends from the plan's points onto the entry axis. Colour is the weight; arrows
@@ -178,33 +146,14 @@ are the target headings.*
 
 The critic uses the passage whose line is nearest to the robot, provided the robot is within
 `global_activation_distance` of it and not past its end. The target repair (below) runs on that
-line, and the result is scored. If no passage applies, the critic falls back to local-costmap mode.
+line, and the result is scored. If no passage applies, the critic adds no cost.
 
-### Local-costmap mode (fallback)
-
-Used when global-plan mode is not configured, when there is no zone map or no transform to it,
-when the plan is in another frame, or when no passage of the plan is near. It works on MPPI's
-pruned path in the local costmap's frame, every cycle:
-
-1. A window of the path from the exit hold (+ 0.1 m) behind the point closest to the robot (the
-   robot may already be inside a passage) to `lookahead_distance` ahead of it.
-2. For each point: arc length, direction, free width (the nearer wall of the local costmap and, if
-   available, the zone map), narrow flag, and the target point; on narrow points the target moves
-   by `costmap_centering` towards the centre of the gap the local costmap sees.
-3. Narrow runs shorter than `min_narrow_points` are dropped (one noisy cell is not a passage).
-4. Weights and targets: 1 on narrow points; 1 for the exit hold after a run, on the run's exit
-   axis carried straight on; over `approach_distance` before a run, a weight $r$ ramping from 0
-   to 1, with the target moving from the path onto the run's entry axis carried straight back
-   (blended by $r$) and the target yaw along the entry axis.
-5. Target repair, then the weighted part of the window plus one weight-0 point at either end
-   becomes the target line.
-
-### Target repair (both modes)
+### Target repair
 
 Localization corrections can move the global path against the real passage by several
 centimetres; following the plan's offset line into a jamb can stall the robot. So wherever the
-robot on the target line would come closer than `half_width + repair_margin` to a lethal cell
-(checked over `sweep_length` ahead of and behind the point, because the body reaches that far
+robot on the target line would come closer than `half_width + repair_margin` to a lethal cell of
+the local costmap or the zone map (checked over `sweep_length` ahead of and behind the point, because the body reaches that far
 along the line), the line there moves away from that wall, as far as the other side allows. With
 both sides too close it moves to the middle if the robot fits at all, otherwise it is left as it
 is (then the passage is too narrow for the robot, and collision avoidance is `CostCritic`'s job).
@@ -217,14 +166,11 @@ lead-in has no wall opposite, so the narrow test alone never sees it.
 flowchart TD
   S["score called"] --> A{"Enabled and farther from the goal than threshold_to_consider?"}
   A -->|no| Z["No cost added"]
-  A -->|yes| B["Take this cycle's zone map, look up the costmap frame to map transform"]
-  B --> C{"Global-plan mode: a passage near the robot and not passed?"}
+  A -->|yes| B["Take this cycle's passages and zone map, look up the costmap frame to map transform"]
+  B --> C{"A passage near the robot and not passed?"}
+  C -->|no| Z
   C -->|yes| D["Target line: lead-in, passage and exit with ramped weights"]
-  C -->|no| E{"Local-costmap mode: narrow stretch within lookahead_distance?"}
-  E -->|no| Z
-  E -->|yes| F["Target line from the pruned path and local costmap widths"]
   D --> G["Repair target points too close to a wall"]
-  F --> G
   G --> H["Each trajectory, every trajectory_point_step-th point"]
   H --> I["Project onto the target line: weight, lateral offset, target heading"]
   I --> J{"Weight above 0?"}
@@ -275,36 +221,28 @@ All parameters are read once, in `initialize()`, under `<controller>.NarrowPassa
 | `cost_power` | int | `2` | Power of the heading error. |
 | `cost_weight` | double | `40.0` | Weight of the heading term, per rad^`cost_power`. |
 | `lateral_weight` | double | `10.0` | Weight of the lateral term, per (offset / 0.1 m)^2. At the defaults a 0.1 m offset costs as much as a 0.5 rad heading error. |
-| `narrow_width` | double | `0.75` | Free width (lethal to lethal, across the path) below which the path is narrow, m. |
-| `max_probe` | double | `0.6` | How far to each side to look for a wall, m. Must be over `narrow_width` / 2. |
-| `lookahead_distance` | double | `1.6` | Local-costmap mode: path searched ahead of the robot for a passage, m. |
-| `approach_distance` | double | `0.7` | Lead-in length before a passage over which the weight ramps 0 to 1, m. |
+| `max_probe` | double | `0.6` | How far to each side the target repair looks for a wall, m. |
+| `approach_distance` | double | `0.7` | Lead-in length before a passage over which the weight ramps 0 to 1, m. Same as the marker's. |
 | `exit_distance` | double | `0.4` | Length after a passage still at full weight, m. At least the footprint's reach behind `base_link`. With `consider_footprint`, the margin added to that reach instead. |
-| `consider_footprint` | bool | `false` | Size the exit hold each cycle from the footprint and the direction of travel (see [Exit hold](#exit-hold)). |
+| `consider_footprint` | bool | `false` | Size the exit hold each cycle from the footprint and the direction of travel (see [Exit hold](#exit-hold)). Same as the marker's (with `exit_distance`). |
 | `zone_radius` | double | `0.4` | Lateral offset beyond which a point counts as off the line (worst heading, lateral offset capped), m. |
 | `heading_tolerance` | double | `0.05` | Heading error not charged, rad. |
 | `lateral_tolerance` | double | `0.02` | Lateral offset not charged, m. |
-| `costmap_centering` | double | `0.0` | Local-costmap mode: 0 = target line on the path, 1 = centre of the gap in the local costmap. |
-| `passage_centering` | double | `0.0` | Global-plan mode: 0 = target line on the plan's points, 1 = middle of the passage in the zone map. |
-| `curved_passages` | bool | `false` | Global-plan mode: also build a curved line through each passage and use whichever line keeps the footprint further from the walls (see [Curved passages](#curved-passages)). |
-| `curve_window` | double | `0.4` | Arc length of the stretch centred together on the curved line, m (about the robot's length). |
-| `clearance_search` | double | `0.2` | Clearance beyond this counts as this much when the two lines are compared, m. |
 | `half_width` | double | `0.19` | Half the robot's width plus any footprint padding, m (target repair). |
 | `repair_margin` | double | `0.01` | Extra clearance on top of `half_width` for the target repair, m. |
 | `sweep_length` | double | `0.36` | Reach of the body ahead of / behind `base_link` along the line (the longer of the two), m. |
-| `min_narrow_points` | int | `2` | Minimum consecutive narrow path points for a passage. |
 | `trajectory_point_step` | int | `4` | Evaluate every n-th trajectory point. |
 | `threshold_to_consider` | double | `0.3` | Distance to the goal within which the critic is off, m, so the goal critics can finish a goal inside a passage. |
-| `zone_map_topic` | string | `""` | Topic of an existing `nav_msgs/OccupancyGrid` in a fixed frame, published by another node (e.g. `/map`); the critic only reads it. Used to find passages along the plan; its lethal cells also count as walls in the local-costmap mode (QoS reliable, transient local). `""` = local costmap only. |
+| `passages_topic` | string | `/narrow_passages` | `jeeves_mppi_critics/NarrowPassages` from `NarrowPassageMarker` (QoS reliable, transient local). |
+| `marker_timeout` | double | `10.0` | Following a path this long (s) without a single passages message gives a warning (see below). |
+| `zone_map_topic` | string | `""` | An occupancy grid in the passages' frame (usually the marker's zone map) whose lethal cells also count as walls for the target repair (QoS reliable, transient local). `""` = the local costmap only. |
 | `zone_map_lethal` | int | `65` | Occupancy value (0 to 100) from which a zone map cell is a wall. |
-| `global_plan_topic` | string | `""` | `nav_msgs/Path` in the zone map's frame for global-plan mode (QoS reliable, volatile). `""` = off; needs `zone_map_topic`. |
-| `global_activation_distance` | double | `1.6` | Global-plan mode: a passage is used when the robot is within this distance of its target line, m. |
-| `straight_lead_in` | double | `1.2` | Global-plan mode: length of the lead-in laid straight on the entry axis, m. At or above `approach_distance` the whole lead-in is straight. |
-| `lead_in_blend` | double | `0.3` | Global-plan mode: length over which the straight lead-in blends into the plan's points, m. |
-| `lead_in_line_yaw` | bool | `false` | Global-plan mode: take the lead-in's target yaw from the lead-in line's own direction instead of the blended yaw. Only with `straight_lead_in` < `approach_distance`. |
-| `lead_in_max_offset` | double | `0.0` | Global-plan mode: furthest a lead-in point may lie from the plan's own point at the same distance before the entry, m; the straight share is reduced to keep it within (0 = no cap). Only with `straight_lead_in` < `approach_distance`. |
+| `global_activation_distance` | double | `1.6` | A passage is used when the robot is within this distance of its target line, m. |
+| `straight_lead_in` | double | `1.2` | Length of the lead-in laid straight on the entry axis, m. At or above `approach_distance` the whole lead-in is straight. |
+| `lead_in_blend` | double | `0.3` | Length over which the straight lead-in blends into the plan's points, m. |
+| `lead_in_line_yaw` | bool | `false` | Take the lead-in's target yaw from the lead-in line's own direction instead of the blended yaw. Only with `straight_lead_in` < `approach_distance`. |
+| `lead_in_max_offset` | double | `0.0` | Furthest a lead-in point may lie from the plan's own point at the same distance before the entry, m; the straight share is reduced to keep it within (0 = no cap). Only with `straight_lead_in` < `approach_distance`. |
 | `lead_in_weight_from_robot` | bool | `false` | Cap each lead-in point's weight at the weight where the robot is, so driving on along the lead-in costs no more than waiting. |
-| `publish_markers` | bool | `false` | Debug: publish the passages of each plan on `/narrow_passage_critic/passages` (`visualization_msgs/MarkerArray`, zone map frame; red = narrow stretch, yellow = lead-in, text = narrowest width). Needs `global_plan_topic`. |
 
 ## Example configuration
 
@@ -322,44 +260,33 @@ controller_server:
         cost_power: 2
         cost_weight: 40.0
         lateral_weight: 10.0
-        narrow_width: 0.75
-        max_probe: 0.6
-        lookahead_distance: 1.6
-        approach_distance: 0.7
-        exit_distance: 0.4
-        consider_footprint: false
+        approach_distance: 0.7      # = the marker's
+        exit_distance: 0.4          # = the marker's
+        consider_footprint: false   # = the marker's
         zone_radius: 0.4
         heading_tolerance: 0.05
         lateral_tolerance: 0.02
-        costmap_centering: 0.0
-        passage_centering: 0.0
-        curved_passages: false
-        curve_window: 0.4
-        clearance_search: 0.2
         half_width: 0.19
         repair_margin: 0.01
         sweep_length: 0.36
-        min_narrow_points: 2
+        max_probe: 0.6
         trajectory_point_step: 4
         threshold_to_consider: 0.3
-        # Global-plan mode: passages found once per plan in a map in a fixed frame. Both topics
-        # must be in the same frame, e.g. the map server's map and the planner server's plan.
-        # Leave both "" for local-costmap mode only.
-        zone_map_topic: "/map"
+        passages_topic: /narrow_passages
+        zone_map_topic: "/map"      # optional: also walls for the target repair
         zone_map_lethal: 65
-        global_plan_topic: "/plan"
         global_activation_distance: 1.6
         straight_lead_in: 1.2
         lead_in_blend: 0.3
         lead_in_line_yaw: false
         lead_in_max_offset: 0.0
         lead_in_weight_from_robot: false
-        publish_markers: false
 ```
 
-`zone_map_topic` can name any occupancy grid in a fixed frame that keeps both sides of the
-passages (see [Global-plan mode](#global-plan-mode-zone-map--global-plan) for what it is used for);
-the critic only subscribes to it. The subscriptions (and the marker publisher) live on a private node, named after the controller node with the suffix
+plus `NarrowPassageMarker` in the smoother server and a `SmoothPath` after the planner in the
+behaviour tree (see [its example](narrow_passage_marker.md#example-configuration)).
+
+The subscriptions live on a private node, named after the controller node with the suffix
 `_narrow_passage`, that is spun by its own thread; the controller's node and executor are not
 touched. That node ignores the process's global arguments (so a `__node` remap does not give it
 the controller's name) and takes `use_sim_time` from the controller.
@@ -392,8 +319,7 @@ The direction comes from the heading, not the velocity, so it is also right when
 stopped, and the band around 90 degrees keeps the hold from switching back and forth while the robot
 turns in place. The footprint is read every cycle, so a footprint that changes at run time (for
 example with an arm) is followed. Without a footprint (no costmap) the hold is `exit_distance`.
-The same hold sets how far behind the robot the local-costmap window starts. The log lines report
-the hold in use.
+The log lines report the hold in use.
 
 With the rear reach plus a margin equal to the old fixed value, driving forwards is unchanged; only
 reversing exits get shorter. In the offline harness, on a scene with a 0.60 m stretch followed by
@@ -409,8 +335,9 @@ carries it on straight along the exit axis while the plan turns. In a curved pas
 the body against one side, and where the plan turns just after the passage the straight exit can
 put the trailing corner into the wall.
 
-With `curved_passages: true` each passage also gets a curved line, and the critic uses whichever of
-the two keeps the footprint further from the walls:
+With the marker's `curved_passages: true` each passage also gets a curved line (built by
+[the marker](narrow_passage_marker.md#curved-line)), and the critic uses whichever of the two keeps
+the footprint further from the walls:
 
 ```mermaid
 flowchart TD
@@ -434,9 +361,10 @@ flowchart TD
   path), so it is available whether or not `consider_footprint` is set.
 - A straight passage gives the same line both ways, so the straight one is kept; the option only
   changes passages where curving buys clearance.
-- The markers show the line in use for the direction of travel when the passages were computed.
-- The log line of a new plan lists both lines' clearances per passage, and the per-cycle line says
-  when the curved line is in use.
+- The markers show the curved line where its worse direction is clearer (the critic still picks
+  per cycle).
+- The marker's log line for a new plan lists both lines' clearances per passage, and the critic's
+  per-cycle line says when the curved line is in use.
 
 In the offline harness on 42 snapshots with passages (doorways, a curved corridor, gaps between
 furniture), the option off gave output identical to the critic without it. With it on, the curved
@@ -455,7 +383,7 @@ Change one parameter at a time and check the result offline first where possible
   a robot 0.38 m wide with `base_link` 0.16 m from its front edge and 0.36 m from its rear edge:
   `half_width` 0.19 (plus padding), `sweep_length` 0.36, `exit_distance` 0.4. For a robot that
   drives both ways, use `consider_footprint` with `exit_distance` as a small margin instead.
-- **`narrow_width`.** Set it to the width below which the robot can no longer turn freely. If it is
+- **`narrow_width`** (the marker's). Set it to the width below which the robot can no longer turn freely. If it is
   too large the critic is active over much of the driving, also in rooms where it only stiffens
   path following; check how often the log reports a narrow path.
 - **`cost_weight`** sets how hard the critic holds the heading against the path critics. If the
@@ -467,7 +395,7 @@ Change one parameter at a time and check the result offline first where possible
 - **`approach_distance`** must be long enough to correct the expected lateral offset at the start
   of the lead-in: if it is too short, the weight rises too late for the robot to move sideways
   before the entry.
-- **Lead-in shape (global-plan mode).** The default lead-in is straight over its whole length. A
+- **Lead-in shape.** The default lead-in is straight over its whole length. A
   long straight lead-in leaves the plan wherever the plan bends before the passage; the critic then
   pulls against the path critics, holding the robot at the entry heading too early and off the
   plan, which can stall it. Then set `straight_lead_in` to about the robot's length and keep
@@ -480,14 +408,14 @@ Change one parameter at a time and check the result offline first where possible
   tests; but it can make tight passages reached through a bend worse, because the blended yaw
   pre-rotates the robot before the corner and the line's own direction does not. Test it on the
   passages that matter before enabling it.
-- **Centering.** If the zone map or the plan is offset from what the sensors see, try
-  `costmap_centering` (local-costmap mode) or `passage_centering` (global-plan mode). Planners tend
+- **Centering.** If the zone map or the plan is offset from what the sensors see, try the marker's
+  `passage_centering`. Planners tend
   to keep the path in the middle of the wider space before a passage rather than in the passage's
   own middle; `passage_centering: 1.0` moves the line to the passage's middle in the zone map.
 - **`threshold_to_consider`** switches the critic off near the goal so that `GoalCritic` and
   `GoalAngleCritic` can finish a goal set inside a passage.
-- **`publish_markers: true`** shows the detected passages in RViz (add a MarkerArray display on
-  `/narrow_passage_critic/passages`).
+- **The marker's `publish_markers: true`** shows the passages in RViz (add a MarkerArray display on
+  `/narrow_passages/markers`).
 
 ## Interaction with the stock critics
 
@@ -544,11 +472,12 @@ the path (turned by π where the robot reverses). On that robot, `GridBased` is 
 **footprint repair planner** (`jeeves_navigation/jeeves_footprint_repair_planner`). It wraps
 `SmacPlanner2D` and replaces stretches below a clearance with the smallest smooth curve along which
 the footprint clears, so the bend moves past the exit.
-- **How the critic gets it:** the repaired plan is what planner_server publishes on `plan`. That is
-  this critic's `global_plan_topic`, so the critic, MPPI's path critics and the behaviour tree all
-  see the same path.
+- **How the critic gets it:** the repaired plan is what `ComputePathToPose` returns, and the
+  `SmoothPath` right after it hands that plan to the marker, so the passages, MPPI's path critics
+  and the behaviour tree all see the same path.
 - **Checking against the zone map:** the repair checks the plan against the planner's map. Use the
-  same map as `zone_map_topic`, so the critic's passages and clearances and the repaired plan agree.
+  same map as the marker's `zone_map_topic`, so the passages and clearances and the repaired plan
+  agree.
 - **Without such a planner:** the critic still works, but expect stalls or rocking at passage exits
   where the plan turns early. The symptom is the robot turning back and forth at the exit, with
   `CostCritic` high on both sides.
@@ -560,16 +489,13 @@ assumptions about the plan hold.
 
 - Only lethal cells count as walls. Unknown cells (and an OccupancyGrid's `-1`) count as free, and
   a ray that leaves the map counts as finding no wall.
-- Global-plan mode needs the plan in the zone map's frame; the plan is not transformed. Passage
-  detection in that mode uses the zone map only; walls only the local costmap sees affect the
-  target repair, not the detection. If the zone map misses one side of a passage, the critic falls
-  back to local-costmap mode for it.
-- A point with no wall within `max_probe` on one side is never narrow: a passage open on one side
-  (a single wall corner) is not detected, only handled by the target repair.
+- The critic sees only the passages the marker found: in the zone map, along the plan (see the
+  marker's [limitations](narrow_passage_marker.md#limitations)). Walls only the local costmap sees
+  affect the target repair, not which passages exist. Without passages it adds no cost.
 - Only one passage is used at a time (the nearest one to the robot that it has not passed).
 - The plan is taken as it is. A plan whose bend the footprint cannot follow (planned for the
   robot's centre) is not corrected; see [Dependency on the global planner](#dependency-on-the-global-planner).
-- In global-plan mode with `passage_centering`, the target yaw on the straight line's passage
+- With `passage_centering`, the target yaw on the straight line's passage
   points remains the plan's own direction per point, also where the stretch has been straightened.
 - With `curved_passages`, the two lines are compared once per plan and zone map, on the zone map
   only; obstacles that only the local costmap sees are left to the target repair and the cost
@@ -577,16 +503,18 @@ assumptions about the plan hold.
 - Several shape constants are fixed: the lateral normalisation (0.1 m), the length over which the
   entry and exit axes are averaged (0.2 m), the yaw smoothing of the lead-in (+-0.15 m) and the
   repair's sampling step along the body (0.05 m).
-- The marker topic `/narrow_passage_critic/passages` is absolute and therefore not namespaced.
-- Compute cost: the widths and the repair are ray marches through the grids, and the scoring is a
+- The default `passages_topic` is absolute and therefore not namespaced.
+- Compute cost: the repair is a ray march through the grids, and the scoring is a
   projection of every evaluated trajectory point onto the target line. In the offline harness this
   took about 2 ms per cycle at roughly 850 rollouts on an embedded ARM computer.
 
 ## Offline harness
 
 `test/critic_test.cpp` builds an offline harness that runs the critic on a snapshot (local
-costmap, path, robot pose; optionally a zone map and its transform), scores a fan of constant
-`(vx, wz)` rollouts like MPPI's, marks those whose footprint hits a lethal cell, and prints how the
-collision-free ones rank. Critic parameters can be overridden on the command line
-(`critic_test SNAPSHOT.txt narrow_width=0.8`); the file's header comment describes the snapshot
-format and the environment variables.
+costmap, path, robot pose; optionally a zone map and its transform). It finds the passages of the
+snapshot's path with `NarrowPassageFinder`, as the marker does (in the zone map, or else in the
+snapshot's costmap), scores a fan of constant `(vx, wz)` rollouts like MPPI's, marks those whose
+footprint hits a lethal cell, and prints how the collision-free ones rank. Critic parameters can be
+overridden on the command line (`critic_test SNAPSHOT.txt cost_weight=60.0`), the finder's with a
+`marker.` prefix (`marker.narrow_width=0.8`); the file's header comment describes the snapshot
+format and the environment variables. `narrow_passage_tool` runs the finder alone.
