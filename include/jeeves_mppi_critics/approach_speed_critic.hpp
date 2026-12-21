@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "nav2_mppi_controller/critic_function.hpp"
+#include "std_msgs/msg/float32_multi_array.hpp"
 #include "visualization_msgs/msg/marker_array.hpp"
 #include "nav2_mppi_controller/models/state.hpp"
 #include "nav2_mppi_controller/tools/utils.hpp"
@@ -160,6 +161,9 @@ protected:
   float heading_threshold_{0.35f};  ///< Heading gap above which the speed is limited, rad
   float heading_max_angular_{0.25f};  ///< Angular velocity to close the heading gap, rad/s
   float heading_min_speed_{0.06f};  ///< Lowest speed limit from the heading gap, m/s
+  /// Heading gap net of the path's own turn over heading_lookahead, so that following a bend is
+  /// no gap and only lagging behind (or pointing away from) the path counts
+  bool heading_subtract_path_turn_{false};
   float tangent_window_{0.15f};  ///< Path either side a point's direction is taken over, m
   float speed_tolerance_{0.02f};  ///< Speed above the limit that costs nothing, m/s
   int trajectory_point_step_{2};  ///< Step between the trajectory points evaluated
@@ -211,6 +215,22 @@ protected:
   /// speed limit per point, m/s; per-term limit scratch buffer, m/s
   std::vector<float> path_s_, path_dir_, limit_, raw_;
   std::vector<int> ahead_;  ///< Path index heading_lookahead further along each point
+  std::vector<float> path_turn_;  ///< The path's own turn over heading_lookahead from each point
+  /// Each term's limit along the path after its braking curve (debug)
+  std::vector<float> lim_turn_, lim_narrow_, lim_goal_;
+  bool debug_{false};  ///< Publish which term limits the speed where (see publishDebug())
+  std::string debug_topic_;  ///< Topic of the debug output
+  rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr debug_pub_;  ///< Debug output
+
+  /**
+   * @brief debug: publish, per cycle, the robot's speed, its heading gap to the path
+   * heading_lookahead ahead and the heading term's limit for it, then the smallest turn, narrow
+   * and goal limits (after their braking curves) over the path 0-0.3, 0.3-1.0 and 1.0-2.0 m
+   * ahead of the robot, then the path's own turn over heading_lookahead at the robot: 13 floats,
+   * -1 = no limit (std_msgs/Float32MultiArray). The gap is net of the path's turn with
+   * heading_subtract_path_turn.
+   */
+  void publishDebug(const CriticData & data);
 };
 
 }  // namespace mppi::critics

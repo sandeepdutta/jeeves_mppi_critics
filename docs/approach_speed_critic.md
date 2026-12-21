@@ -206,9 +206,12 @@ All parameters are read under the critic's namespace, e.g. `FollowPath.ApproachS
 | `heading_threshold` | double | `0.35` | Heading gap (folded to [0, pi/2]) above which the speed is limited, rad. |
 | `heading_max_angular` | double | `0.25` | Angular velocity at which the heading gap is to be closed over the lookahead; the limit is `heading_max_angular * heading_lookahead / gap`, rad/s. |
 | `heading_min_speed` | double | `0.06` | Lowest speed limit from the heading gap, m/s. |
+| `heading_subtract_path_turn` | bool | `false` | Take the heading gap net of the path's own turn over `heading_lookahead`. Measured against the path that far ahead, a robot following a bend exactly has a gap equal to the bend's turn there, and `heading_max_angular * heading_lookahead / gap` then caps the turn rate in every bend at `heading_max_angular` (often below `turn_max_angular`). With this on, only the heading's lag behind (or away from) the path counts, and bends are the turn term's job. On the robot this was developed on: open-bend speed 0.22-0.26 -> 0.30-0.34 m/s, wobble and turn reversals unchanged. |
 | `tangent_window` | double | `0.15` | Path distance either side of a point its direction is taken over, m. |
 | `speed_tolerance` | double | `0.02` | Speed above the limit that costs nothing, m/s. |
 | `trajectory_point_step` | int | `2` | Evaluate every n-th trajectory point. |
+| `debug` | bool | `false` | Publish, every cycle, which term limits the speed at the robot and ahead on `debug_topic` (`std_msgs/Float32MultiArray`, 13 values: robot speed, heading gap, heading limit, then the turn / narrow / goal limits over 0-0.3, 0.3-1.0 and 1.0-2.0 m of path ahead, then the path's own turn over `heading_lookahead`; -1 = no limit). |
+| `debug_topic` | string | `/approach_speed_critic/debug` | Topic of the debug output. |
 
 ## Example configuration
 

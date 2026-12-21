@@ -104,6 +104,12 @@ void ApproachSpeedCritic::initialize()
   getParam(heading_threshold_, "heading_threshold", 0.35f);      // rad
   getParam(heading_max_angular_, "heading_max_angular", 0.25f);  // rad/s
   getParam(heading_min_speed_, "heading_min_speed", 0.06f);      // m/s
+  // Heading gap net of the path's own turn over heading_lookahead (2026-12-21): measured against
+  // the path heading_lookahead ahead, a robot following a bend exactly has a "gap" equal to the
+  // bend's turn over that distance, and heading_max_angular * heading_lookahead / gap then caps
+  // every bend's turn rate at heading_max_angular, below turn_max_angular. With this on, only the
+  // heading's lag behind (or away from) the path counts; turns are the turn term's job.
+  getParam(heading_subtract_path_turn_, "heading_subtract_path_turn", false);
   // The path's direction at a point is taken over this much path either side of it, m: paths from
   // grid planners (e.g. Smac 2D, NavFn) step between the 8 grid directions point to point, so the
   // direction between neighbouring points is too noisy for turn detection.
@@ -112,6 +118,9 @@ void ApproachSpeedCritic::initialize()
   getParam(speed_tolerance_, "speed_tolerance", 0.02f);
   // Every n-th trajectory point is evaluated, to save compute (as PathAlignCritic).
   getParam(trajectory_point_step_, "trajectory_point_step", 2);
+  // debug: per cycle, which term limits the speed at the robot and ahead (publishDebug()).
+  getParam(debug_, "debug", false);
+  getParam(debug_topic_, "debug_topic", std::string("/approach_speed_critic/debug"));
   RCLCPP_INFO(
     logger_, "ApproachSpeedCritic: weight %.1f, power %u; goal %s (decel %.2f, min %.2f m/s); "
     "turns %s (> %.2f rad over %.2f m, %.2f rad/s, min %.2f m/s, decel %.2f); narrow %s (< %.2f m, "
@@ -121,7 +130,8 @@ void ApproachSpeedCritic::initialize()
     turn_max_angular_, turn_min_speed_, turn_decel_, narrow_enabled_ ? "on" : "off",
     narrow_width_, narrow_speed_, narrow_decel_, heading_enabled_ ? "on" : "off",
     heading_threshold_, heading_lookahead_, heading_max_angular_, heading_min_speed_);
-  if (narrow_enabled_ && !narrow_zones_topic_.empty()) {
+  const bool zones = narrow_enabled_ && !narrow_zones_topic_.empty();
+  if (zones || debug_) {
     // As NarrowPassageCritic: a private node with its own executor and thread, so the
     // controller's node and executor are never involved.
     auto node = parent_.lock();
@@ -137,15 +147,22 @@ void ApproachSpeedCritic::initialize()
     sub_node_ = std::make_shared<rclcpp::Node>(
       std::string(node ? node->get_name() : "controller") + "_approach_speed",
       node ? node->get_namespace() : "/", opts);
-    zones_sub_ = sub_node_->create_subscription<visualization_msgs::msg::MarkerArray>(
-      narrow_zones_topic_, rclcpp::QoS(1).reliable().transient_local(),
-      [this](visualization_msgs::msg::MarkerArray::ConstSharedPtr m) {setZoneMarkers(m);});
+    if (zones) {
+      zones_sub_ = sub_node_->create_subscription<visualization_msgs::msg::MarkerArray>(
+        narrow_zones_topic_, rclcpp::QoS(1).reliable().transient_local(),
+        [this](visualization_msgs::msg::MarkerArray::ConstSharedPtr m) {setZoneMarkers(m);});
+      RCLCPP_INFO(
+        logger_, "ApproachSpeedCritic: narrow zones from the markers on '%s' (match %.2f m)",
+        narrow_zones_topic_.c_str(), narrow_zone_match_);
+    }
+    if (debug_) {
+      debug_pub_ = sub_node_->create_publisher<std_msgs::msg::Float32MultiArray>(
+        debug_topic_, rclcpp::QoS(10));
+      RCLCPP_INFO(logger_, "ApproachSpeedCritic: debug output on '%s'", debug_topic_.c_str());
+    }
     sub_exec_ = std::make_shared<rclcpp::executors::SingleThreadedExecutor>();
     sub_exec_->add_node(sub_node_);
     sub_thread_ = std::thread([exec = sub_exec_]() {exec->spin();});
-    RCLCPP_INFO(
-      logger_, "ApproachSpeedCritic: narrow zones from the markers on '%s' (match %.2f m)",
-      narrow_zones_topic_.c_str(), narrow_zone_match_);
   }
 }
 
@@ -258,6 +275,41 @@ float ApproachSpeedCritic::probeLethal(float x, float y, float dx, float dy) con
   return -1.0f;
 }
 
+// Smallest of each term over three windows of path ahead; the heading term for the robot's own
+// heading (a trajectory's points use their own headings, so this is the cycle's starting value).
+void ApproachSpeedCritic::publishDebug(const CriticData & data)
+{
+  constexpr float kNone = 1.0e3f;
+  const int n = static_cast<int>(path_s_.size());
+  const float half_pi = 0.5f * static_cast<float>(M_PI);
+  std_msgs::msg::Float32MultiArray m;
+  m.data.push_back(static_cast<float>(data.state.speed.linear.x));
+  const auto & q = data.state.pose.pose.orientation;
+  const float yaw = static_cast<float>(
+    std::atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z)));
+  float gap = std::fabs(angleDiff(yaw, path_dir_[ahead_[start_]]));
+  if (gap > half_pi) {gap = static_cast<float>(M_PI) - gap;}
+  float own = std::fabs(angleDiff(path_dir_[ahead_[start_]], path_dir_[start_]));
+  if (own > half_pi) {own = static_cast<float>(M_PI) - own;}
+  if (heading_subtract_path_turn_) {gap = std::max(0.0f, gap - own);}
+  m.data.push_back(gap);
+  m.data.push_back(
+    heading_enabled_ && gap > heading_threshold_ ?
+    std::max(heading_min_speed_, heading_max_angular_ * heading_lookahead_ / gap) : -1.0f);
+  const float edges[4] = {0.0f, 0.3f, 1.0f, 2.0f};
+  for (int w = 0; w < 3; ++w) {
+    for (const auto * v : {&lim_turn_, &lim_narrow_, &lim_goal_}) {
+      float lo = kNone;
+      for (int k = start_; k < n && static_cast<int>(v->size()) == n; ++k) {
+        if (path_s_[k] >= edges[w] && path_s_[k] < edges[w + 1]) {lo = std::min(lo, (*v)[k]);}
+      }
+      m.data.push_back(lo < kNone ? lo : -1.0f);
+    }
+  }
+  m.data.push_back(own);
+  debug_pub_->publish(m);
+}
+
 // 1. Find the path point nearest the robot (start_), the distance along the path from it and
 //    the path's direction at each point (over tangent_window either side).
 // 2. Build the speed limit profile limit_ along the path, the minimum of the enabled terms:
@@ -271,6 +323,9 @@ float ApproachSpeedCritic::probeLethal(float x, float y, float dx, float dy) con
 void ApproachSpeedCritic::score(CriticData & data)
 {
   limit_.clear();
+  lim_turn_.clear();
+  lim_narrow_.clear();
+  lim_goal_.clear();
   if (!enabled_ || (!goal_enabled_ && !turn_enabled_ && !narrow_enabled_ && !heading_enabled_)) {
     return;
   }
@@ -311,6 +366,7 @@ void ApproachSpeedCritic::score(CriticData & data)
   // Speed limit along the path: turns, then braking curves back from them and from the goal.
   constexpr float kNone = 1.0e3f;  // No limit, m/s
   limit_.assign(n, kNone);
+  if (debug_pub_) {lim_goal_.assign(n, kNone);}
   // A braking curve back from each limited point: v(s) = sqrt(v_k^2 + 2 * decel * (s_k - s)).
   // One backward pass applies it from every point at once (each point is limited by the curve
   // from the next one), then the term is merged into limit_ by the minimum.
@@ -343,6 +399,7 @@ void ApproachSpeedCritic::score(CriticData & data)
       }
     }
     brake(raw_, turn_decel_);
+    if (debug_pub_) {lim_turn_ = raw_;}
   }
   if (narrow_enabled_ && !narrow_zones_topic_.empty() && updateZones()) {
     // Zones from the markers: narrow_speed on path points near a lead-in or passage line, held
@@ -372,6 +429,7 @@ void ApproachSpeedCritic::score(CriticData & data)
       }
     }
     brake(raw_, narrow_decel_);
+    if (debug_pub_) {lim_narrow_ = raw_;}
   } else if (narrow_enabled_ && costmap_ != nullptr) {
     raw_.assign(n, kNone);
     for (int k = start_; k < n; ++k) {
@@ -391,6 +449,7 @@ void ApproachSpeedCritic::score(CriticData & data)
       }
     }
     brake(raw_, narrow_decel_);
+    if (debug_pub_) {lim_narrow_ = raw_;}
   }
   if (goal_enabled_) {
     const float gx = static_cast<float>(data.goal.position.x);
@@ -401,6 +460,7 @@ void ApproachSpeedCritic::score(CriticData & data)
       for (int k = start_; k < n; ++k) {
         const float s = path_s_[n - 1] - path_s_[k];
         limit_[k] = std::min(limit_[k], std::sqrt(v2 + 2.0f * goal_decel_ * s));
+        if (debug_pub_) {lim_goal_[k] = std::sqrt(v2 + 2.0f * goal_decel_ * s);}
       }
     }
   }
@@ -422,7 +482,19 @@ void ApproachSpeedCritic::score(CriticData & data)
       ahead_[k] = j;
     }
   }
+  // The path's own turn from each point to heading_lookahead ahead, folded into [0, pi/2].
+  path_turn_.assign(n, 0.0f);
+  if (heading_enabled_ && heading_subtract_path_turn_) {
+    for (int k = start_; k < n; ++k) {
+      float a = std::fabs(angleDiff(path_dir_[ahead_[k]], path_dir_[k]));
+      if (a > 0.5f * static_cast<float>(M_PI)) {a = static_cast<float>(M_PI) - a;}
+      path_turn_[k] = a;
+    }
+  }
   const float half_pi = 0.5f * static_cast<float>(M_PI);
+  if (debug_pub_) {
+    publishDebug(data);
+  }
 
   // Each trajectory point against the limit at the same distance along the path.
   const auto & tx = data.trajectories.x;
@@ -457,6 +529,9 @@ void ApproachSpeedCritic::score(CriticData & data)
         // Either direction of travel lines up: the gap is folded into [0, pi/2].
         float gap = std::fabs(angleDiff(tyaws(b, t), path_dir_[ahead_[k]]));
         if (gap > half_pi) {gap = static_cast<float>(M_PI) - gap;}
+        if (heading_subtract_path_turn_) {
+          gap = std::max(0.0f, gap - path_turn_[k]);
+        }
         if (gap > heading_threshold_) {
           lim = std::min(
             lim, std::max(heading_min_speed_, heading_max_angular_ * heading_lookahead_ / gap));
