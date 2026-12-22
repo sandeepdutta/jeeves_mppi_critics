@@ -321,6 +321,13 @@ The plan's planner map should be the marker's zone map, so passages and plan agr
 - Fixed shape constants: lateral normalisation 0.1 m, entry/exit axis averaging 0.2 m, lead-in yaw
   smoothing ±0.15 m, repair sampling step 0.05 m.
 - The default `passages_topic` is absolute and not namespaced.
+- Compute cost: about 0.05 ms per cycle away from passages. Near one, every evaluated trajectory
+  point is matched to its nearest segment of the target line. That search is exact (the full
+  scan's segment, ties to the lowest index) but starts from the segment the trajectory's previous
+  point matched and skips groups of 8 segments, and single segments, by their bounding boxes and
+  the distance to their infinite line. 2026-12-21, closed-loop sim near a doorway (800 rollouts,
+  every 4th of 56 points, ~55-point line), back to back: 2.5-4 ms per cycle instead of 6.7-10.5 ms
+  for the full scan; trajectory costs identical on 67 offline snapshots (53,600 rollouts).
 
 ## Offline harness
 
