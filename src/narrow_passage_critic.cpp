@@ -68,8 +68,8 @@ void footprintReach(
   }
 }
 
-// Nearest point of a polyline to (x, y): squared distance, segment, position along it (0..1), and
-// whether it lies beyond the end of the last segment.
+// Nearest point of a polyline to a query point: squared distance, segment, position along it
+// (0..1), and whether the query lies beyond the end of the last segment.
 struct Nearest
 {
   float d2{std::numeric_limits<float>::max()};
@@ -78,131 +78,55 @@ struct Nearest
   bool past_end{false};
 };
 
-// The nearest point of segment k of a polyline to (x, y). The one place this arithmetic lives, so
-// the full scan and the grid search below give bit-identical results.
-template<class Point>
-inline void segmentNearest(
-  const std::vector<Point> & line, size_t k, float x, float y, float & d2, float & u, float & u_raw)
-{
-  const Point & p0 = line[k];
-  const Point & p1 = line[k + 1];
-  const float sx = p1.x - p0.x, sy = p1.y - p0.y;
-  const float len2 = sx * sx + sy * sy;
-  u_raw = len2 > 1e-9f ? ((x - p0.x) * sx + (y - p0.y) * sy) / len2 : 0.0f;
-  u = std::min(1.0f, std::max(0.0f, u_raw));
-  const float qx = p0.x + u * sx - x, qy = p0.y + u * sy - y;
-  d2 = qx * qx + qy * qy;
-}
-
-// Full scan: the smallest distance, ties to the lowest segment index.
-template<class Point>
-Nearest nearestOnLine(const std::vector<Point> & line, float x, float y)
-{
-  Nearest best;
-  for (size_t k = 0; k + 1 < line.size(); ++k) {
-    float d2, u, u_raw;
-    segmentNearest(line, k, x, y, d2, u, u_raw);
-    if (d2 < best.d2) {
-      best = {d2, k, u, k + 2 == line.size() && u_raw > 1.0f};
-    }
-  }
-  return best;
-}
-
-// Exact nearestOnLine() for many points against one line (2026-12-21: the full scan per evaluated
-// trajectory point took 6-11 ms per cycle near a passage). Each segment's bounding box is kept; a
-// query first evaluates a hint segment (the one the previous point of the same trajectory matched,
-// usually the answer or next to it), then skips every segment whose bounding box is already
-// farther than the best distance so far (a lower bound on its distance). The segments that remain
-// are evaluated with the same arithmetic as the full scan, ties to the lowest index, so the result
-// is the full scan's.
-template<class Point>
-class LineIndex
+// A polyline's segments as flat arrays. nearest() measures the distance to every segment without
+// branches, so the compiler vectorizes it: on target lines of 17-70 points that is faster than
+// skipping far segments by their bounding boxes.
+class Segments
 {
 public:
-  void build(const std::vector<Point> & line)
+  template<class Point>
+  explicit Segments(const std::vector<Point> & line)
+  : n_(line.size() < 2 ? 0 : line.size() - 1), x_(n_), y_(n_), sx_(n_), sy_(n_), inv_len2_(n_),
+    d2_(n_)
   {
-    const size_t n = line.size() < 2 ? 0 : line.size() - 1;
-    bx0_.resize(n); by0_.resize(n); bx1_.resize(n); by1_.resize(n);
-    px_.resize(n); py_.resize(n); sx_.resize(n); sy_.resize(n); len2_.resize(n);
-    for (size_t k = 0; k < n; ++k) {
-      bx0_[k] = std::min(line[k].x, line[k + 1].x);
-      by0_[k] = std::min(line[k].y, line[k + 1].y);
-      bx1_[k] = std::max(line[k].x, line[k + 1].x);
-      by1_[k] = std::max(line[k].y, line[k + 1].y);
-      px_[k] = line[k].x;
-      py_[k] = line[k].y;
-      sx_[k] = line[k + 1].x - line[k].x;
-      sy_[k] = line[k + 1].y - line[k].y;
-      len2_[k] = sx_[k] * sx_[k] + sy_[k] * sy_[k];
-    }
-    // Chunks of kChunk consecutive segments with their joint bounding box, so a query skips whole
-    // chunks that cannot hold a closer segment.
-    const size_t nc = (n + kChunk - 1) / kChunk;
-    cx0_.assign(nc, 0.0f); cy0_.assign(nc, 0.0f); cx1_.assign(nc, 0.0f); cy1_.assign(nc, 0.0f);
-    for (size_t c = 0; c < nc; ++c) {
-      const size_t k0 = c * kChunk, k1 = std::min(n, k0 + kChunk);
-      cx0_[c] = bx0_[k0]; cy0_[c] = by0_[k0]; cx1_[c] = bx1_[k0]; cy1_[c] = by1_[k0];
-      for (size_t k = k0 + 1; k < k1; ++k) {
-        cx0_[c] = std::min(cx0_[c], bx0_[k]); cy0_[c] = std::min(cy0_[c], by0_[k]);
-        cx1_[c] = std::max(cx1_[c], bx1_[k]); cy1_[c] = std::max(cy1_[c], by1_[k]);
-      }
+    for (size_t k = 0; k < n_; ++k) {
+      x_[k] = line[k].x;
+      y_[k] = line[k].y;
+      sx_[k] = line[k + 1].x - x_[k];
+      sy_[k] = line[k + 1].y - y_[k];
+      const float len2 = sx_[k] * sx_[k] + sy_[k] * sy_[k];
+      inv_len2_[k] = len2 > 1e-9f ? 1.0f / len2 : 0.0f;
     }
   }
 
-  Nearest nearest(const std::vector<Point> & line, float x, float y, size_t hint) const
+  // Ties go to the lowest segment index.
+  Nearest nearest(float x, float y)
   {
-    const size_t n = bx0_.size();
     Nearest best;
-    if (n == 0) {
-      return best;
+    for (size_t k = 0; k < n_; ++k) {
+      const float u = std::min(1.0f, std::max(0.0f, along(k, x, y)));
+      const float dx = x_[k] + u * sx_[k] - x, dy = y_[k] + u * sy_[k] - y;
+      d2_[k] = dx * dx + dy * dy;
+      best.d2 = std::min(best.d2, d2_[k]);
     }
-    auto consider = [&](size_t k) {
-        float d2, u, u_raw;
-        segmentNearest(line, k, x, y, d2, u, u_raw);
-        if (d2 < best.d2 || (d2 == best.d2 && k < best.seg)) {
-          best = {d2, k, u, k + 2 == line.size() && u_raw > 1.0f};
-        }
-      };
-    if (hint >= n) {hint = 0;}
-    consider(hint);
-    const size_t nc = cx0_.size();
-    for (size_t c = 0; c < nc; ++c) {
-      const size_t k0 = c * kChunk, k1 = std::min(n, k0 + kChunk);
-      {
-        const float dx = std::max(std::max(cx0_[c] - x, x - cx1_[c]), 0.0f);
-        const float dy = std::max(std::max(cy0_[c] - y, y - cy1_[c]), 0.0f);
-        const float lb = dx * dx + dy * dy;
-        // No segment of this chunk can be closer (or, at an equal distance, come first).
-        if (lb > best.d2 || (lb == best.d2 && k0 > best.seg)) {
-          continue;
-        }
-      }
-      for (size_t k = k0; k < k1; ++k) {
-        if (k == hint) {continue;}
-        const float dx = std::max(std::max(bx0_[k] - x, x - bx1_[k]), 0.0f);
-        const float dy = std::max(std::max(by0_[k] - y, y - by1_[k]), 0.0f);
-        const float lb = dx * dx + dy * dy;
-        if (lb > best.d2 || (lb == best.d2 && k > best.seg)) {
-          continue;
-        }
-        // The segment is no closer than the infinite line through it: cross^2 / len2 is that
-        // distance squared. Compared without the division, with a margin so that rounding can
-        // only keep a segment, never drop one the full scan would take.
-        const float cross = (x - px_[k]) * sy_[k] - (y - py_[k]) * sx_[k];
-        if (len2_[k] > 1e-9f && cross * cross > best.d2 * len2_[k] * 1.0001f + 1e-12f) {
-          continue;
-        }
-        consider(k);
-      }
+    while (best.seg + 1 < n_ && d2_[best.seg] > best.d2) {++best.seg;}
+    if (n_ > 0) {
+      const float u = along(best.seg, x, y);
+      best.u = std::min(1.0f, std::max(0.0f, u));
+      best.past_end = best.seg + 1 == n_ && u > 1.0f;
     }
     return best;
   }
 
 private:
-  static constexpr size_t kChunk = 8;
-  std::vector<float> bx0_, by0_, bx1_, by1_, px_, py_, sx_, sy_, len2_;
-  std::vector<float> cx0_, cy0_, cx1_, cy1_;  ///< Chunk bounding boxes
+  // Position of (x, y) projected onto segment k: 0 at its start, 1 at its end.
+  float along(size_t k, float x, float y) const
+  {
+    return ((x - x_[k]) * sx_[k] + (y - y_[k]) * sy_[k]) * inv_len2_[k];
+  }
+
+  size_t n_;
+  std::vector<float> x_, y_, sx_, sy_, inv_len2_, d2_;
 };
 
 // Index of the path point closest to the robot (-1 for an empty path).
@@ -634,7 +558,7 @@ bool NarrowPassageCritic::findZone(const CriticData & data)
     }
     const bool curved = useCurved(p);
     auto line = targetLine(p, curved, step);
-    const Nearest nr = nearestOnLine(line, rx, ry);
+    const Nearest nr = Segments(line).nearest(rx, ry);
     const float d = std::sqrt(nr.d2);
     if (nr.past_end || d > global_activation_distance_ || d >= best_d) {
       continue;
@@ -785,6 +709,8 @@ void NarrowPassageCritic::score(CriticData & data)
   const int counted = (steps + stride - 1) / stride;
   const float half_pi = 0.5f * kPi;
 
+  Segments segments(zone_);
+
   // lead_in_weight_from_robot: on the lead-in (the part of zone_ before its first full-weight
   // point), weights are capped at the weight of the robot's own projection onto the line.
   size_t first_full = zone_.size();
@@ -793,26 +719,19 @@ void NarrowPassageCritic::score(CriticData & data)
     for (size_t k = 0; k < zone_.size(); ++k) {
       if (zone_[k].ramp >= 1.0f) {first_full = k; break;}
     }
-    const Nearest r = nearestOnLine(
-      zone_, static_cast<float>(data.state.pose.pose.position.x),
+    const Nearest r = segments.nearest(
+      static_cast<float>(data.state.pose.pose.position.x),
       static_cast<float>(data.state.pose.pose.position.y));
     if (r.d2 < std::numeric_limits<float>::max()) {
       robot_ramp = zone_[r.seg].ramp + r.u * (zone_[r.seg + 1].ramp - zone_[r.seg].ramp);
     }
   }
 
-  // Exact nearest segment for every evaluated point: bounding-box pruning, hinted by the segment
-  // the trajectory's previous evaluated point matched.
-  LineIndex<ZonePoint> index;
-  index.build(zone_);
-
   for (int b = 0; b < batch; ++b) {
     float cost = 0.0f;
-    size_t hint = 0;
     for (int t = 0; t < steps; t += stride) {
       // No distance cut-off: leaving the line sideways is never a way out of the cost.
-      const Nearest nr = index.nearest(zone_, tx(b, t), ty(b, t), hint);
-      hint = nr.seg;
+      const Nearest nr = segments.nearest(tx(b, t), ty(b, t));
       const ZonePoint & p0 = zone_[nr.seg];
       const ZonePoint & p1 = zone_[nr.seg + 1];
       float ramp = p0.ramp + nr.u * (p1.ramp - p0.ramp);
@@ -825,13 +744,15 @@ void NarrowPassageCritic::score(CriticData & data)
       const float lat = std::sqrt(nr.d2);
       float e = half_pi;  // off the line altogether: the worst heading
       if (lat <= zone_radius_) {
-        // Either direction of travel lines up: the error is folded into [0, pi/2].
-        e = std::fabs(angleDiff(tyaws(b, t), nr.u < 0.5f ? p0.yaw : p1.yaw));
-        if (e > half_pi) {e = kPi - e;}
+        // Either direction of travel lines up: the angle to the nearest multiple of pi.
+        const float d = tyaws(b, t) - (nr.u < 0.5f ? p0.yaw : p1.yaw);
+        e = std::fabs(d - kPi * std::round(d / kPi));
       }
       e = std::max(0.0f, e - heading_tolerance_);
       const float l = std::max(0.0f, std::min(lat, zone_radius_) - lateral_tolerance_) / 0.1f;
-      cost += ramp * (weight_ * std::pow(e, static_cast<float>(power_)) + lateral_weight_ * l * l);
+      const float heading = power_ == 1 ? e :
+        (power_ == 2 ? e * e : std::pow(e, static_cast<float>(power_)));
+      cost += ramp * (weight_ * heading + lateral_weight_ * l * l);
     }
     data.costs(b) += cost / static_cast<float>(counted);
   }

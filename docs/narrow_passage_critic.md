@@ -95,11 +95,11 @@ flowchart TD
   subgraph fz["findZone()"]
     F1["Each passage: straight or curved line, useCurved()"]
     F2["Target line in the costmap frame: lead-in, passage, exit hold, weights: targetLine()"]
-    F3{"Nearest line within global_activation_distance and not past its end? nearestOnLine()"}
+    F3{"Nearest line within global_activation_distance and not past its end? Segments::nearest()"}
     F4["Move points too close to a wall, probing the local costmap and zone map: repairTargets(), probe()"]
   end
   subgraph lp["score(): cost loop"]
-    L1["Each trajectory, every trajectory_point_step-th point: projection on the line, nearestOnLine()"]
+    L1["Each trajectory, every trajectory_point_step-th point: projection on the line, Segments::nearest()"]
     L2["Weight there (capped with lead_in_weight_from_robot); weight 0 skipped"]
     L3["Heading error folded to 0..pi/2 (pi/2 beyond zone_radius) and lateral offset, less the tolerances"]
     L4["Weighted mean added to data.costs"]
@@ -322,12 +322,10 @@ The plan's planner map should be the marker's zone map, so passages and plan agr
   smoothing ±0.15 m, repair sampling step 0.05 m.
 - The default `passages_topic` is absolute and not namespaced.
 - Compute cost: about 0.05 ms per cycle away from passages. Near one, every evaluated trajectory
-  point is matched to its nearest segment of the target line. That search is exact (the full
-  scan's segment, ties to the lowest index) but starts from the segment the trajectory's previous
-  point matched and skips groups of 8 segments, and single segments, by their bounding boxes and
-  the distance to their infinite line. 2026-12-21, closed-loop sim near a doorway (800 rollouts,
-  every 4th of 56 points, ~55-point line), back to back: 2.5-4 ms per cycle instead of 6.7-10.5 ms
-  for the full scan; trajectory costs identical on 67 offline snapshots (53,600 rollouts).
+  point is measured against every segment of the target line, in a loop the compiler vectorizes.
+  Offline on recorded passages (2026-12-22, 800 rollouts, every 4th of 56 points, 17-70 point
+  lines, one free Jetson Orin core): 0.5-1.5 ms per cycle, of which about 0.2 ms builds and repairs
+  the line. It grows with the length of the line, and is higher when the CPU is busy.
 
 ## Offline harness
 
